@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { motion, AnimatePresence, useReducedMotion, useScroll, useTransform, useSpring, useMotionValue, useMotionTemplate } from 'motion/react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { motion, AnimatePresence, useReducedMotion, useSpring, useMotionValue, useMotionTemplate } from 'motion/react';
 import { 
   Flame, 
   Settings, 
@@ -12,7 +12,6 @@ import {
   ChevronLeft,
   Menu, 
   X,
-  ArrowRight,
   Factory,
   Zap,
   Thermometer,
@@ -20,7 +19,10 @@ import {
   CheckCircle2,
   RefreshCw,
   Copy,
-  ArrowUp
+  ArrowUp,
+  Activity,
+  Award,
+  AlertTriangle
 } from 'lucide-react';
 import { 
   PRODUCTS, 
@@ -32,223 +34,922 @@ import {
 } from './constants';
 
 import { Routes, Route, Link, useLocation, useNavigate } from 'react-router-dom';
-import { ReactLenis, useLenis } from 'lenis/react';
 import { Canvas, useFrame } from '@react-three/fiber';
-import { OrbitControls, Float, Sparkles, MeshDistortMaterial, Environment, ContactShadows } from '@react-three/drei';
+import { OrbitControls, Float, Environment, ContactShadows, AccumulativeShadows, RandomizedLight, Html } from '@react-three/drei';
 import * as THREE from 'three';
 import ProductDetails from './pages/ProductDetails';
 import OhmsCalculator from './components/OhmsCalculator';
+import { HeatShaderBackground } from './components/HeatShaderBackground';
 
-const TubularHeater = () => {
+// ----------------------------------------------------------------------
+// SHARED PBR MATERIAL FACTORY
+// ----------------------------------------------------------------------
+const useHeaterMaterials = (power: number) => {
+  const emissiveColor = useMemo(() => {
+    if (power === 0) return new THREE.Color("#18181b");
+    if (power < 30) return new THREE.Color("#7f1d1d");
+    if (power < 60) return new THREE.Color("#dc2626");
+    if (power < 85) return new THREE.Color("#ea580c");
+    return new THREE.Color("#f59e0b");
+  }, [power]);
+
+  // Quadratic ramp for more realistic heat glow
+  const emissiveIntensity = useMemo(() => {
+    if (power === 0) return 0;
+    const t = power / 100;
+    return t * t * 18.0;
+  }, [power]);
+
+  const polishedMetal = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#e4e4e7",
+    metalness: 0.97,
+    roughness: 0.06,
+    clearcoat: 0.4,
+    clearcoatRoughness: 0.15,
+    envMapIntensity: 1.8,
+  }), []);
+
+  const brushedSteel = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#d4d4d8",
+    metalness: 0.92,
+    roughness: 0.22,
+    clearcoat: 0.2,
+    clearcoatRoughness: 0.3,
+    envMapIntensity: 1.4,
+  }), []);
+
+  const darkSteel = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#3f3f46",
+    metalness: 0.85,
+    roughness: 0.35,
+    clearcoat: 0.15,
+    clearcoatRoughness: 0.4,
+    envMapIntensity: 1.2,
+  }), []);
+
+  const brass = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#d97706",
+    metalness: 0.88,
+    roughness: 0.18,
+    clearcoat: 0.3,
+    clearcoatRoughness: 0.2,
+    envMapIntensity: 1.6,
+  }), []);
+
+  const ceramic = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#f5f5f4",
+    metalness: 0,
+    roughness: 0.85,
+    clearcoat: 0.05,
+    envMapIntensity: 0.6,
+  }), []);
+
+  const rubber = useMemo(() => new THREE.MeshStandardMaterial({
+    color: "#27272a",
+    metalness: 0,
+    roughness: 0.92,
+  }), []);
+
+  const terminalCopper = useMemo(() => new THREE.MeshPhysicalMaterial({
+    color: "#b45309",
+    metalness: 0.92,
+    roughness: 0.14,
+    clearcoat: 0.5,
+    clearcoatRoughness: 0.1,
+    envMapIntensity: 2.0,
+  }), []);
+
+  const glowing = useMemo(() => new THREE.MeshStandardMaterial({
+    color: emissiveColor,
+    emissive: emissiveColor,
+    emissiveIntensity,
+    roughness: 0.15,
+    toneMapped: false,
+  }), [emissiveColor, emissiveIntensity]);
+
+  const glowingDoubleSide = useMemo(() => new THREE.MeshStandardMaterial({
+    color: emissiveColor,
+    emissive: emissiveColor,
+    emissiveIntensity,
+    roughness: 0.2,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  }), [emissiveColor, emissiveIntensity]);
+
+  return { polishedMetal, brushedSteel, darkSteel, brass, ceramic, rubber, terminalCopper, glowing, glowingDoubleSide, emissiveColor, emissiveIntensity };
+};
+
+// ----------------------------------------------------------------------
+// HEX BOLT HELPER
+// ----------------------------------------------------------------------
+const HexBolt = ({ position, material, height = 0.35, radius = 0.09 }: { position: [number, number, number]; material: THREE.Material; height?: number; radius?: number }) => (
+  <group position={position}>
+    <mesh material={material} castShadow>
+      <cylinderGeometry args={[radius, radius, height, 6]} />
+    </mesh>
+    {/* Bolt head top face bevel */}
+    <mesh position={[0, height / 2, 0]} material={material}>
+      <cylinderGeometry args={[radius * 0.7, radius, 0.04, 6]} />
+    </mesh>
+  </group>
+);
+
+// ----------------------------------------------------------------------
+// 3D INTERACTIVE TUBULAR HEATER BUNDLE (ENHANCED)
+// ----------------------------------------------------------------------
+interface TubularHeaterProps {
+  power: number;
+  exploded?: boolean;
+}
+
+const TubularHeater = ({ power, exploded = false }: TubularHeaterProps) => {
   const meshRef = useRef<THREE.Group>(null);
-  
+  const { polishedMetal, darkSteel, terminalCopper, glowing, brushedSteel } = useHeaterMaterials(power);
+
   useFrame((state) => {
     if (meshRef.current) {
-      meshRef.current.rotation.x = state.clock.getElapsedTime() * 0.1 + Math.PI / 4;
-      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.15;
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.12;
     }
   });
 
-  // Highly reflective stainless steel for tubes
-  const tubeMaterial = new THREE.MeshStandardMaterial({ 
-    color: "#e4e4e7", 
-    metalness: 0.95, 
-    roughness: 0.15 
-  });
-  
-  // Glowing hot orange for the active bends
-  const glowingMaterial = new THREE.MeshStandardMaterial({
-    color: "#ea580c",
-    emissive: "#ea580c",
-    emissiveIntensity: 4,
-    toneMapped: false
-  });
+  const tubeRadius = 0.085;
+  const tubeLength = 4.2;
+  const bendRadius = 0.23;
+  const explodeOffset = exploded ? 1.2 : 0;
 
-  // Brushed/cast heavy steel for the flange base
-  const flangeMaterial = new THREE.MeshStandardMaterial({
-    color: "#52525b",
-    metalness: 0.85,
-    roughness: 0.5
-  });
+  // Gasket ring material
+  const gasketMaterial = useMemo(() => new THREE.MeshStandardMaterial({
+    color: "#1a1a2e",
+    roughness: 0.95,
+    metalness: 0,
+  }), []);
 
-  // Brass/copper for terminal pins
-  const pinMaterial = new THREE.MeshStandardMaterial({
-    color: "#d97706",
-    metalness: 0.9,
-    roughness: 0.3
-  });
-
-  const tubeRadius = 0.09;
-  const tubeLength = 4.5;
-  const bendRadius = 0.24;
-  
-  const renderUTube = (xOffset: number, zOffset: number, rotationY: number, key: string | number) => {
-    return (
-      <group key={key} position={[xOffset, 0, zOffset]} rotation={[0, rotationY, 0]}>
-        <mesh position={[0, tubeLength/2, bendRadius]} material={tubeMaterial} castShadow receiveShadow>
-          <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 32]} />
-        </mesh>
-        <mesh position={[0, tubeLength/2, -bendRadius]} material={tubeMaterial} castShadow receiveShadow>
-          <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 32]} />
-        </mesh>
-        <mesh position={[0, tubeLength, 0]} rotation={[0, Math.PI/2, 0]} material={glowingMaterial}>
-          <torusGeometry args={[bendRadius, tubeRadius, 32, 64, Math.PI]} />
-        </mesh>
-      </group>
-    );
-  };
+  const renderUTube = (xOffset: number, zOffset: number, rotationY: number, key: string) => (
+    <group key={key} position={[xOffset, explodeOffset * 0.5, zOffset]} rotation={[0, rotationY, 0]}>
+      {/* Left leg */}
+      <mesh position={[0, tubeLength / 2, bendRadius]} material={polishedMetal} castShadow receiveShadow>
+        <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 32]} />
+      </mesh>
+      {/* Right leg */}
+      <mesh position={[0, tubeLength / 2, -bendRadius]} material={polishedMetal} castShadow receiveShadow>
+        <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 32]} />
+      </mesh>
+      {/* Glowing U-bend */}
+      <mesh position={[0, tubeLength, 0]} rotation={[0, Math.PI / 2, 0]} material={glowing}>
+        <torusGeometry args={[bendRadius, tubeRadius, 32, 64, Math.PI]} />
+      </mesh>
+      {/* Welded fillet at bend base (both sides) */}
+      <mesh position={[0, tubeLength - 0.05, bendRadius]} material={brushedSteel}>
+        <torusGeometry args={[tubeRadius + 0.02, 0.025, 12, 24]} />
+      </mesh>
+      <mesh position={[0, tubeLength - 0.05, -bendRadius]} material={brushedSteel}>
+        <torusGeometry args={[tubeRadius + 0.02, 0.025, 12, 24]} />
+      </mesh>
+    </group>
+  );
 
   return (
-    <group ref={meshRef} position={[0, -1.5, 0]} scale={0.85}>
-      {/* Terminal Housing (Back) */}
-      <mesh position={[0, -0.8, 0]} material={flangeMaterial} castShadow receiveShadow>
-        <cylinderGeometry args={[1.3, 1.3, 1.6, 64]} />
+    <group ref={meshRef} position={[0, -1.2, 0]} scale={0.9}>
+      {/* Main cylindrical housing */}
+      <mesh position={[0, -0.8, 0]} material={darkSteel} castShadow receiveShadow>
+        <cylinderGeometry args={[1.2, 1.2, 1.4, 64]} />
       </mesh>
-      
-      {/* Flange Base Plate */}
-      <mesh position={[0, 0, 0]} material={flangeMaterial} castShadow receiveShadow>
-        <cylinderGeometry args={[2.0, 2.0, 0.3, 64]} />
-      </mesh>
+      {/* Thread grooves on housing */}
+      {[0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (
+        <mesh key={`groove-${i}`} position={[0, -0.15 + i * 0.12, 0]} material={darkSteel}>
+          <torusGeometry args={[1.21, 0.008, 8, 64]} />
+        </mesh>
+      ))}
 
-      {/* Hex Bolts on Flange Plate */}
+      {/* Mounting flange plate */}
+      <group position={[0, exploded ? 0.6 : 0, 0]}>
+        <mesh material={darkSteel} castShadow receiveShadow>
+          <cylinderGeometry args={[1.8, 1.8, 0.25, 64]} />
+        </mesh>
+        {/* Flange edge bevel */}
+        <mesh position={[0, 0.125, 0]} material={darkSteel}>
+          <cylinderGeometry args={[1.75, 1.8, 0.06, 64]} />
+        </mesh>
+        {/* Gasket ring */}
+        <mesh position={[0, -0.14, 0]} material={gasketMaterial}>
+          <torusGeometry args={[1.3, 0.06, 8, 64]} />
+        </mesh>
+      </group>
+
+      {/* Hex bolts (proper hex geometry + head bevel) */}
       {[0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
         const angle = i * (Math.PI / 4);
         return (
-          <mesh key={`bolt-${i}`} position={[Math.cos(angle) * 1.7, 0.15, Math.sin(angle) * 1.7]} material={tubeMaterial} castShadow>
-            <cylinderGeometry args={[0.1, 0.1, 0.4, 6]} />
-          </mesh>
+          <HexBolt
+            key={`bolt-${i}`}
+            position={[Math.cos(angle) * 1.5, exploded ? 0.8 : 0.15, Math.sin(angle) * 1.5]}
+            material={polishedMetal}
+            height={0.35}
+            radius={0.09}
+          />
         );
       })}
-      
-      {/* Heavy Duty 7-Rod Bundle (1 Center, 6 Outer) */}
+
+      {/* U-tube heating elements */}
       {renderUTube(0, 0, 0, 'center')}
       {[0, 1, 2, 3, 4, 5].map((i) => {
         const angle = i * (Math.PI / 3);
-        const radius = 0.85;
-        // Point the U-bends radially outwards
-        return renderUTube(Math.cos(angle) * radius, Math.sin(angle) * radius, angle + Math.PI/2, `outer-${i}`);
+        const radius = 0.8;
+        return renderUTube(Math.cos(angle) * radius, Math.sin(angle) * radius, angle + Math.PI / 2, `outer-${i}`);
       })}
 
-      {/* Terminal Pins block */}
-      <mesh position={[0, -1.65, 0]} material={flangeMaterial} castShadow>
-         <cylinderGeometry args={[1.0, 1.0, 0.1, 32]} />
+      {/* Bottom closure plate */}
+      <mesh position={[0, -1.55 - explodeOffset * 0.3, 0]} material={darkSteel} castShadow>
+        <cylinderGeometry args={[0.9, 0.9, 0.1, 32]} />
       </mesh>
-      
+
+      {/* Terminal pins */}
       {[0, 1, 2, 3, 4, 5].map((i) => {
         const angle = i * (Math.PI / 3);
-        const radius = 0.7;
+        const radius = 0.65;
         return (
-          <mesh key={`pin-${i}`} position={[Math.cos(angle) * radius, -1.9, Math.sin(angle) * radius]} material={pinMaterial} castShadow>
-             <cylinderGeometry args={[0.06, 0.06, 0.5, 16]} />
-          </mesh>
+          <group key={`pin-group-${i}`} position={[Math.cos(angle) * radius, -1.8 - explodeOffset * 0.5, Math.sin(angle) * radius]}>
+            <mesh material={terminalCopper} castShadow>
+              <cylinderGeometry args={[0.05, 0.05, 0.45, 16]} />
+            </mesh>
+            {/* Threaded tip */}
+            <mesh position={[0, -0.25, 0]} material={terminalCopper}>
+              <cylinderGeometry args={[0.04, 0.055, 0.12, 16]} />
+            </mesh>
+          </group>
         );
       })}
-      {/* Center Pins */}
-      <mesh position={[0.15, -1.9, 0]} material={pinMaterial} castShadow>
-         <cylinderGeometry args={[0.06, 0.06, 0.5, 16]} />
-      </mesh>
-      <mesh position={[-0.15, -1.9, 0]} material={pinMaterial} castShadow>
-         <cylinderGeometry args={[0.06, 0.06, 0.5, 16]} />
-      </mesh>
     </group>
   );
 };
 
-const Hero3DBackground = () => {
-  return (
-    <>
-      {/* Realistic HDRI Environment map for metal reflections */}
-      <Environment preset="warehouse" />
-      
-      <ambientLight intensity={1.2} />
-      <directionalLight position={[10, 15, 10]} intensity={3} color="#ffffff" castShadow />
-      <directionalLight position={[-10, -10, -5]} intensity={1.5} color="#ea580c" />
-      
-      <Float speed={1.5} rotationIntensity={0.6} floatIntensity={1.5}>
-        <TubularHeater />
-      </Float>
-      
-      <ContactShadows position={[0, -2.5, 0]} opacity={0.4} scale={10} blur={2} far={4} />
-      
-      <Sparkles count={150} scale={12} size={2.5} speed={0.3} color="#ea580c" opacity={0.8} />
-    </>
-  );
-};
+// ----------------------------------------------------------------------
+// 3D CARTRIDGE HEATER MODEL (ENHANCED)
+// ----------------------------------------------------------------------
+const CartridgeHeaterModel = ({ power, exploded = false }: { power: number; exploded?: boolean }) => {
+  const meshRef = useRef<THREE.Group>(null);
+  const { polishedMetal, brushedSteel, ceramic, rubber, glowing } = useHeaterMaterials(power);
+  const explodeOffset = exploded ? 0.8 : 0;
 
-const PageTransition = () => {
-  const shouldReduceMotion = useReducedMotion();
-  if (shouldReduceMotion) return null;
-  return (
-    <>
-      <motion.div
-        className="fixed inset-0 bg-white z-[9998] origin-bottom pointer-events-none"
-        initial={{ scaleY: 1 }}
-        animate={{ scaleY: 0 }}
-        exit={{ scaleY: 0 }}
-        transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
-      />
-      <motion.div
-        className="fixed inset-0 bg-white z-[9998] origin-top pointer-events-none"
-        initial={{ scaleY: 0 }}
-        animate={{ scaleY: 0 }}
-        exit={{ scaleY: 1 }}
-        transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
-      />
-    </>
-  );
-};
+  useFrame((state) => {
+    if (meshRef.current) {
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.15;
+    }
+  });
 
-const CustomCursor = () => {
-  const [mousePosition, setMousePosition] = useState({ x: 0, y: 0 });
-  const [isHovering, setIsHovering] = useState(false);
-
-  useEffect(() => {
-    const updateMousePosition = (e: MouseEvent) => {
-      setMousePosition({ x: e.clientX, y: e.clientY });
-    };
-    
-    const handleMouseOver = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      if (target.tagName.toLowerCase() === 'a' || target.tagName.toLowerCase() === 'button' || target.closest('a') || target.closest('button')) {
-        setIsHovering(true);
-      } else {
-        setIsHovering(false);
-      }
-    };
-
-    window.addEventListener('mousemove', updateMousePosition);
-    window.addEventListener('mouseover', handleMouseOver);
-    return () => {
-      window.removeEventListener('mousemove', updateMousePosition);
-      window.removeEventListener('mouseover', handleMouseOver);
-    };
+  // Spiral groove marks along sheath
+  const groovePositions = useMemo(() => {
+    const positions: number[] = [];
+    for (let i = 0; i < 28; i++) {
+      positions.push(-1.0 + i * 0.1);
+    }
+    return positions;
   }, []);
 
   return (
-    <>
-      <motion.div
-        className="fixed top-0 left-0 w-4 h-4 bg-orange-500 rounded-full pointer-events-none z-[10000] mix-blend-multiply"
-        animate={{
-          x: mousePosition.x - 8,
-          y: mousePosition.y - 8,
-          scale: isHovering ? 2 : 1,
-          opacity: isHovering ? 0 : 1
-        }}
-        transition={{ type: "spring", stiffness: 500, damping: 28, mass: 0.5 }}
-      />
-      <motion.div
-        className="fixed top-0 left-0 w-12 h-12 border-2 border-orange-500/50 rounded-full pointer-events-none z-[9999]"
-        animate={{
-          x: mousePosition.x - 24,
-          y: mousePosition.y - 24,
-          scale: isHovering ? 1.5 : 1,
-          backgroundColor: isHovering ? "rgba(234, 88, 12, 0.1)" : "transparent",
-        }}
-        transition={{ type: "spring", stiffness: 250, damping: 20, mass: 0.8 }}
-      />
-    </>
+    <group ref={meshRef} position={[0, -0.2, 0]} scale={1.1}>
+      {/* Main cylindrical sheath body */}
+      <mesh position={[0, 0.4, 0]} material={polishedMetal} castShadow receiveShadow>
+        <cylinderGeometry args={[0.32, 0.32, 3.0, 48]} />
+      </mesh>
+
+      {/* Spiral groove rings along sheath */}
+      {groovePositions.map((yPos, i) => (
+        <mesh key={`groove-${i}`} position={[0, yPos, 0]} material={brushedSteel}>
+          <torusGeometry args={[0.321, 0.005, 6, 48]} />
+        </mesh>
+      ))}
+
+      {/* Tapered bullet nose tip */}
+      <mesh position={[0, 1.95 + explodeOffset * 0.4, 0]} material={polishedMetal} castShadow>
+        <coneGeometry args={[0.32, 0.35, 48]} />
+      </mesh>
+
+      {/* Glowing heat zone */}
+      <mesh position={[0, 1.1 + explodeOffset * 0.2, 0]} material={glowing} castShadow>
+        <cylinderGeometry args={[0.324, 0.324, 1.4, 48]} />
+      </mesh>
+
+      {/* Ceramic insulator collar */}
+      <group position={[0, -1.15 - explodeOffset * 0.3, 0]}>
+        <mesh material={ceramic} castShadow>
+          <cylinderGeometry args={[0.36, 0.36, 0.3, 32]} />
+        </mesh>
+        {/* Chamfered top edge */}
+        <mesh position={[0, 0.15, 0]} material={ceramic}>
+          <cylinderGeometry args={[0.32, 0.36, 0.06, 32]} />
+        </mesh>
+        {/* Chamfered bottom edge */}
+        <mesh position={[0, -0.15, 0]} material={ceramic}>
+          <cylinderGeometry args={[0.36, 0.32, 0.06, 32]} />
+        </mesh>
+      </group>
+
+      {/* Strain-relief rubber grommet */}
+      <mesh position={[0, -1.45 - explodeOffset * 0.5, 0]} material={rubber} castShadow>
+        <cylinderGeometry args={[0.26, 0.30, 0.18, 24]} />
+      </mesh>
+
+      {/* Lead wires */}
+      <group position={[0, -1.55 - explodeOffset * 0.6, 0]}>
+        {/* Wire 1 - red */}
+        <mesh position={[-0.08, -0.6, 0]}>
+          <cylinderGeometry args={[0.04, 0.04, 1.2, 16]} />
+          <meshStandardMaterial color="#991b1b" roughness={0.7} />
+        </mesh>
+        {/* Wire 2 - blue */}
+        <mesh position={[0.08, -0.6, 0]}>
+          <cylinderGeometry args={[0.04, 0.04, 1.2, 16]} />
+          <meshStandardMaterial color="#1e3a5f" roughness={0.7} />
+        </mesh>
+      </group>
+    </group>
   );
 };
+
+// ----------------------------------------------------------------------
+// 3D CERAMIC BAND HEATER MODEL (ENHANCED)
+// ----------------------------------------------------------------------
+const BandHeaterModel = ({ power, exploded = false }: { power: number; exploded?: boolean }) => {
+  const meshRef = useRef<THREE.Group>(null);
+  const { polishedMetal, brushedSteel, darkSteel, terminalCopper, ceramic, glowingDoubleSide } = useHeaterMaterials(power);
+  const explodeOffset = exploded ? 0.6 : 0;
+
+  useFrame((state) => {
+    if (meshRef.current) {
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.1;
+      meshRef.current.rotation.x = 0.25;
+    }
+  });
+
+  return (
+    <group ref={meshRef} scale={1.25} position={[0, 0, 0]}>
+      {/* Outer metal sheath */}
+      <mesh material={polishedMetal} castShadow receiveShadow>
+        <cylinderGeometry args={[1.0, 1.0, 1.2, 64, 1, true]} />
+      </mesh>
+
+      {/* Ventilation slot cutouts (visual rings) */}
+      {[-0.35, 0, 0.35].map((yPos, i) => (
+        <mesh key={`vent-${i}`} position={[0, yPos, 0]} material={darkSteel}>
+          <torusGeometry args={[1.005, 0.012, 6, 64]} />
+        </mesh>
+      ))}
+
+      {/* Inner glowing ceramic layer */}
+      <mesh material={glowingDoubleSide} position={[0, exploded ? -explodeOffset : 0, 0]}>
+        <cylinderGeometry args={[0.94, 0.94, 1.1, 64, 1, true]} />
+      </mesh>
+
+      {/* Steatite tile segments (inner ring) */}
+      {!exploded && [0, 1, 2, 3, 4, 5, 6, 7].map((i) => {
+        const angle = i * (Math.PI / 4);
+        return (
+          <mesh key={`tile-${i}`} position={[Math.cos(angle) * 0.92, 0, Math.sin(angle) * 0.92]} rotation={[0, -angle, 0]} material={ceramic}>
+            <boxGeometry args={[0.04, 1.0, 0.35]} />
+          </mesh>
+        );
+      })}
+
+      {/* Spring-steel clamp with thumb-screw */}
+      <group position={[1.0 + (exploded ? 0.5 : 0), 0, 0]}>
+        <mesh material={darkSteel} castShadow>
+          <boxGeometry args={[0.18, 1.0, 0.35]} />
+        </mesh>
+        {/* Clamp bolts */}
+        <mesh position={[0, 0.25, 0]} rotation={[Math.PI / 2, 0, 0]} material={polishedMetal}>
+          <cylinderGeometry args={[0.03, 0.03, 0.6, 16]} />
+        </mesh>
+        <mesh position={[0, -0.25, 0]} rotation={[Math.PI / 2, 0, 0]} material={polishedMetal}>
+          <cylinderGeometry args={[0.03, 0.03, 0.6, 16]} />
+        </mesh>
+        {/* Thumb-screw knobs */}
+        <mesh position={[0.32, 0.25, 0]} rotation={[Math.PI / 2, 0, 0]} material={darkSteel}>
+          <cylinderGeometry args={[0.06, 0.06, 0.08, 16]} />
+        </mesh>
+        <mesh position={[0.32, -0.25, 0]} rotation={[Math.PI / 2, 0, 0]} material={darkSteel}>
+          <cylinderGeometry args={[0.06, 0.06, 0.08, 16]} />
+        </mesh>
+      </group>
+
+      {/* Top edge ring */}
+      <mesh position={[0, 0.6, 0]} material={brushedSteel}>
+        <torusGeometry args={[1.0, 0.025, 12, 64]} />
+      </mesh>
+      {/* Bottom edge ring */}
+      <mesh position={[0, -0.6, 0]} material={brushedSteel}>
+        <torusGeometry args={[1.0, 0.025, 12, 64]} />
+      </mesh>
+
+      {/* Wiring junction box */}
+      <group position={[0, 0.6 + (exploded ? explodeOffset : 0), -0.4]}>
+        {/* Box body */}
+        <mesh position={[0, 0.22, 0]} material={darkSteel} castShadow>
+          <boxGeometry args={[0.5, 0.3, 0.25]} />
+        </mesh>
+        {/* Box lid */}
+        <mesh position={[0, 0.38, 0]} material={brushedSteel}>
+          <boxGeometry args={[0.52, 0.04, 0.27]} />
+        </mesh>
+        {/* Terminal posts */}
+        <mesh position={[-0.12, 0.12, 0]} material={terminalCopper} castShadow>
+          <cylinderGeometry args={[0.035, 0.035, 0.35, 16]} />
+        </mesh>
+        <mesh position={[0.12, 0.12, 0]} material={terminalCopper} castShadow>
+          <cylinderGeometry args={[0.035, 0.035, 0.35, 16]} />
+        </mesh>
+        {/* Terminal nuts */}
+        <mesh position={[-0.12, 0.3, 0]} material={terminalCopper}>
+          <cylinderGeometry args={[0.05, 0.05, 0.04, 6]} />
+        </mesh>
+        <mesh position={[0.12, 0.3, 0]} material={terminalCopper}>
+          <cylinderGeometry args={[0.05, 0.05, 0.04, 6]} />
+        </mesh>
+      </group>
+    </group>
+  );
+};
+
+// ----------------------------------------------------------------------
+// 3D IMMERSION HEATER MODEL (ENHANCED)
+// ----------------------------------------------------------------------
+const ImmersionHeaterModel = ({ power, exploded = false }: { power: number; exploded?: boolean }) => {
+  const meshRef = useRef<THREE.Group>(null);
+  const { polishedMetal, brass, darkSteel, rubber, glowing, brushedSteel, terminalCopper } = useHeaterMaterials(power);
+  const explodeOffset = exploded ? 0.8 : 0;
+
+  useFrame((state) => {
+    if (meshRef.current) {
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.12;
+    }
+  });
+
+  const tubeRadius = 0.075;
+  const tubeLength = 3.4;
+  const bendRadius = 0.18;
+
+  const renderSingleLoop = (xOffset: number, rotationZ: number, key: string) => (
+    <group key={key} position={[xOffset, explodeOffset * 0.3, 0]} rotation={[0, 0, rotationZ]}>
+      {/* Left tube leg */}
+      <mesh position={[-bendRadius, tubeLength / 2, 0]} material={polishedMetal} castShadow>
+        <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 24]} />
+      </mesh>
+      {/* Right tube leg */}
+      <mesh position={[bendRadius, tubeLength / 2, 0]} material={polishedMetal} castShadow>
+        <cylinderGeometry args={[tubeRadius, tubeRadius, tubeLength, 24]} />
+      </mesh>
+      {/* Glowing U-bend */}
+      <mesh position={[0, tubeLength, 0]} rotation={[Math.PI / 2, 0, 0]} material={glowing}>
+        <torusGeometry args={[bendRadius, tubeRadius, 24, 48]} />
+      </mesh>
+      {/* Weld saddle at bend base */}
+      <mesh position={[-bendRadius, tubeLength - 0.02, 0]} material={brushedSteel}>
+        <torusGeometry args={[tubeRadius + 0.015, 0.018, 8, 24]} />
+      </mesh>
+      <mesh position={[bendRadius, tubeLength - 0.02, 0]} material={brushedSteel}>
+        <torusGeometry args={[tubeRadius + 0.015, 0.018, 8, 24]} />
+      </mesh>
+    </group>
+  );
+
+  return (
+    <group ref={meshRef} position={[0, -0.9, 0]} scale={0.95}>
+      {/* Hex plug body (proper 6-sided) */}
+      <mesh position={[0, -0.2, 0]} material={brass} castShadow receiveShadow>
+        <cylinderGeometry args={[0.9, 0.9, 0.35, 6]} />
+      </mesh>
+      {/* Thread grooves on hex plug */}
+      {[0, 1, 2, 3].map((i) => (
+        <mesh key={`hex-thread-${i}`} position={[0, -0.08 + i * 0.06, 0]} material={brass}>
+          <torusGeometry args={[0.78, 0.006, 6, 48]} />
+        </mesh>
+      ))}
+
+      {/* Upper mounting flange disc */}
+      <mesh position={[0, 0.1, 0]} material={brass} castShadow>
+        <cylinderGeometry args={[0.8, 0.8, 0.25, 48]} />
+      </mesh>
+
+      {/* Thermowell pocket tube (between elements) */}
+      <mesh position={[0, tubeLength * 0.4, 0]} material={brushedSteel} castShadow>
+        <cylinderGeometry args={[0.04, 0.04, tubeLength * 0.7, 16]} />
+      </mesh>
+      <mesh position={[0, tubeLength * 0.7, 0]} material={polishedMetal}>
+        <sphereGeometry args={[0.045, 16, 16]} />
+      </mesh>
+
+      {/* U-tube heating loops */}
+      {renderSingleLoop(-0.3, 0, 'loop1')}
+      {renderSingleLoop(0, 0.04, 'loop2')}
+      {renderSingleLoop(0.3, -0.04, 'loop3')}
+
+      {/* Terminal box housing */}
+      <group position={[0, -0.55 - explodeOffset * 0.4, 0]}>
+        <mesh material={darkSteel} castShadow>
+          <cylinderGeometry args={[0.7, 0.7, 0.45, 48]} />
+        </mesh>
+        {/* Terminal box lid */}
+        <mesh position={[0, -0.25, 0]} material={brushedSteel}>
+          <cylinderGeometry args={[0.72, 0.72, 0.05, 48]} />
+        </mesh>
+        {/* Terminal screws */}
+        {[0, 1, 2, 3].map((i) => {
+          const angle = i * (Math.PI / 2) + Math.PI / 4;
+          return (
+            <mesh key={`term-screw-${i}`} position={[Math.cos(angle) * 0.5, -0.28, Math.sin(angle) * 0.5]} material={terminalCopper}>
+              <cylinderGeometry args={[0.035, 0.035, 0.08, 8]} />
+            </mesh>
+          );
+        })}
+      </group>
+    </group>
+  );
+};
+
+// ----------------------------------------------------------------------
+// 3D THERMOCOUPLE SENSOR MODEL (NEW)
+// ----------------------------------------------------------------------
+const ThermocoupleModel = ({ power, exploded = false }: { power: number; exploded?: boolean }) => {
+  const meshRef = useRef<THREE.Group>(null);
+  const { polishedMetal, ceramic, darkSteel, brushedSteel, terminalCopper, glowing } = useHeaterMaterials(power);
+  const explodeOffset = exploded ? 0.7 : 0;
+
+  useFrame((state) => {
+    if (meshRef.current) {
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.14;
+    }
+  });
+
+  return (
+    <group ref={meshRef} position={[0, -0.5, 0]} scale={1.2}>
+      {/* Probe shaft */}
+      <mesh position={[0, 1.2, 0]} material={polishedMetal} castShadow receiveShadow>
+        <cylinderGeometry args={[0.08, 0.08, 3.5, 32]} />
+      </mesh>
+
+      {/* Probe tip (exposed sensing junction) */}
+      <mesh position={[0, 3.0 + explodeOffset * 0.3, 0]} material={glowing}>
+        <sphereGeometry args={[0.09, 24, 24]} />
+      </mesh>
+      <mesh position={[0, 2.85 + explodeOffset * 0.3, 0]} material={polishedMetal}>
+        <coneGeometry args={[0.08, 0.2, 24]} />
+      </mesh>
+
+      {/* Ceramic sheath section */}
+      <mesh position={[0, 2.2 + explodeOffset * 0.15, 0]} material={ceramic} castShadow>
+        <cylinderGeometry args={[0.1, 0.1, 1.2, 24]} />
+      </mesh>
+
+      {/* Bayonet mount spring housing */}
+      <group position={[0, -0.6 - explodeOffset * 0.2, 0]}>
+        <mesh material={darkSteel} castShadow>
+          <cylinderGeometry args={[0.18, 0.18, 0.5, 32]} />
+        </mesh>
+        {/* Spring grooves */}
+        {[0, 1, 2].map((i) => (
+          <mesh key={`spring-${i}`} position={[0, -0.15 + i * 0.12, 0]} material={brushedSteel}>
+            <torusGeometry args={[0.185, 0.012, 8, 32]} />
+          </mesh>
+        ))}
+        {/* Bayonet tab */}
+        <mesh position={[0.18, 0.1, 0]} material={darkSteel}>
+          <boxGeometry args={[0.08, 0.15, 0.06]} />
+        </mesh>
+      </group>
+
+      {/* Terminal head (round cap) */}
+      <group position={[0, -1.1 - explodeOffset * 0.4, 0]}>
+        <mesh material={darkSteel} castShadow>
+          <cylinderGeometry args={[0.35, 0.35, 0.4, 32]} />
+        </mesh>
+        {/* Screw-cap lid */}
+        <mesh position={[0, 0.22, 0]} material={brushedSteel}>
+          <cylinderGeometry args={[0.37, 0.37, 0.06, 32]} />
+        </mesh>
+        {/* Lid knurl texture rings */}
+        {[0, 1, 2].map((i) => (
+          <mesh key={`knurl-${i}`} position={[0, 0.22, 0]} material={darkSteel}>
+            <torusGeometry args={[0.37, 0.008, 6, 32 + i * 4]} />
+          </mesh>
+        ))}
+      </group>
+
+      {/* Color-coded lead wires (Type K: Yellow + Red) */}
+      <group position={[0, -1.5 - explodeOffset * 0.6, 0]}>
+        <mesh position={[-0.1, -0.5, 0]}>
+          <cylinderGeometry args={[0.03, 0.03, 1.0, 12]} />
+          <meshStandardMaterial color="#eab308" roughness={0.7} />
+        </mesh>
+        <mesh position={[0.1, -0.5, 0]}>
+          <cylinderGeometry args={[0.03, 0.03, 1.0, 12]} />
+          <meshStandardMaterial color="#dc2626" roughness={0.7} />
+        </mesh>
+      </group>
+    </group>
+  );
+};
+
+// ----------------------------------------------------------------------
+// 3D SCR POWER CONTROLLER MODEL (NEW)
+// ----------------------------------------------------------------------
+const SCRControllerModel = ({ power, exploded = false }: { power: number; exploded?: boolean }) => {
+  const meshRef = useRef<THREE.Group>(null);
+  const { darkSteel, brushedSteel, terminalCopper, polishedMetal } = useHeaterMaterials(power);
+  const explodeOffset = exploded ? 0.6 : 0;
+
+  useFrame((state) => {
+    if (meshRef.current) {
+      meshRef.current.rotation.y = state.clock.getElapsedTime() * 0.1;
+    }
+  });
+
+  // LED material - green when power > 0, red when off
+  const ledGreenMaterial = useMemo(() => new THREE.MeshStandardMaterial({
+    color: power > 0 ? "#22c55e" : "#1a1a1a",
+    emissive: power > 0 ? new THREE.Color("#22c55e") : new THREE.Color("#000000"),
+    emissiveIntensity: power > 0 ? 4.0 : 0,
+    toneMapped: false,
+  }), [power]);
+
+  const ledRedMaterial = useMemo(() => new THREE.MeshStandardMaterial({
+    color: power > 80 ? "#ef4444" : "#1a1a1a",
+    emissive: power > 80 ? new THREE.Color("#ef4444") : new THREE.Color("#000000"),
+    emissiveIntensity: power > 80 ? 5.0 : 0,
+    toneMapped: false,
+  }), [power]);
+
+  const plasticDark = useMemo(() => new THREE.MeshStandardMaterial({
+    color: "#1c1c1e",
+    roughness: 0.75,
+    metalness: 0.05,
+  }), []);
+
+  return (
+    <group ref={meshRef} position={[0, 0, 0]} scale={1.0}>
+      {/* Main enclosure body */}
+      <mesh material={plasticDark} castShadow receiveShadow>
+        <boxGeometry args={[2.0, 2.8, 1.2]} />
+      </mesh>
+
+      {/* Front panel face plate */}
+      <mesh position={[0, 0, 0.61]} material={darkSteel}>
+        <boxGeometry args={[1.96, 2.76, 0.03]} />
+      </mesh>
+
+      {/* Status label area (embossed rectangle) */}
+      <mesh position={[0, 0.6, 0.63]} material={brushedSteel}>
+        <boxGeometry args={[1.2, 0.5, 0.01]} />
+      </mesh>
+
+      {/* LED indicators */}
+      <group position={[-0.35, -0.1, 0.64]}>
+        {/* Green = RUN */}
+        <mesh material={ledGreenMaterial}>
+          <sphereGeometry args={[0.06, 16, 16]} />
+        </mesh>
+        {/* LED housing ring */}
+        <mesh material={darkSteel}>
+          <torusGeometry args={[0.07, 0.015, 8, 24]} />
+        </mesh>
+      </group>
+      <group position={[0.35, -0.1, 0.64]}>
+        {/* Red = FAULT */}
+        <mesh material={ledRedMaterial}>
+          <sphereGeometry args={[0.06, 16, 16]} />
+        </mesh>
+        <mesh material={darkSteel}>
+          <torusGeometry args={[0.07, 0.015, 8, 24]} />
+        </mesh>
+      </group>
+
+      {/* Heatsink fins on back panel */}
+      <group position={[0, 0, -0.6 - (exploded ? explodeOffset : 0)]}>
+        {Array.from({ length: 10 }).map((_, i) => (
+          <mesh key={`fin-${i}`} position={[-0.72 + i * 0.16, 0, -0.1]} material={brushedSteel} castShadow>
+            <boxGeometry args={[0.04, 2.4, 0.5]} />
+          </mesh>
+        ))}
+        {/* Heatsink base plate */}
+        <mesh position={[0, 0, 0.12]} material={darkSteel}>
+          <boxGeometry args={[1.96, 2.76, 0.06]} />
+        </mesh>
+      </group>
+
+      {/* Top terminal block */}
+      <group position={[0, 1.4 + (exploded ? explodeOffset * 0.5 : 0), 0.2]}>
+        <mesh material={darkSteel} castShadow>
+          <boxGeometry args={[1.5, 0.25, 0.5]} />
+        </mesh>
+        {/* Screw connectors */}
+        {[-0.5, -0.17, 0.17, 0.5].map((xPos, i) => (
+          <group key={`top-term-${i}`} position={[xPos, 0.15, 0]}>
+            <mesh material={terminalCopper}>
+              <cylinderGeometry args={[0.06, 0.06, 0.12, 8]} />
+            </mesh>
+            <mesh position={[0, 0.08, 0]} material={polishedMetal}>
+              <cylinderGeometry args={[0.045, 0.045, 0.04, 16]} />
+            </mesh>
+          </group>
+        ))}
+      </group>
+
+      {/* Bottom terminal block */}
+      <group position={[0, -1.4 - (exploded ? explodeOffset * 0.5 : 0), 0.2]}>
+        <mesh material={darkSteel} castShadow>
+          <boxGeometry args={[1.5, 0.25, 0.5]} />
+        </mesh>
+        {[-0.5, -0.17, 0.17, 0.5].map((xPos, i) => (
+          <group key={`bot-term-${i}`} position={[xPos, -0.15, 0]}>
+            <mesh material={terminalCopper}>
+              <cylinderGeometry args={[0.06, 0.06, 0.12, 8]} />
+            </mesh>
+            <mesh position={[0, -0.08, 0]} material={polishedMetal}>
+              <cylinderGeometry args={[0.045, 0.045, 0.04, 16]} />
+            </mesh>
+          </group>
+        ))}
+      </group>
+
+      {/* DIN-rail mount clips at bottom */}
+      <group position={[0, -1.3, -0.5]}>
+        <mesh position={[-0.5, 0, 0]} material={darkSteel}>
+          <boxGeometry args={[0.15, 0.35, 0.3]} />
+        </mesh>
+        <mesh position={[0.5, 0, 0]} material={darkSteel}>
+          <boxGeometry args={[0.15, 0.35, 0.3]} />
+        </mesh>
+      </group>
+    </group>
+  );
+};
+
+// ----------------------------------------------------------------------
+// HEAT PULSE ANIMATION (subtle glow pulsation)
+// ----------------------------------------------------------------------
+const HeatPulse = ({ power }: { power: number }) => {
+  const lightRef = useRef<THREE.PointLight>(null);
+  useFrame((state) => {
+    if (lightRef.current && power > 0) {
+      const pulse = Math.sin(state.clock.getElapsedTime() * 3) * 0.3 + 0.7;
+      lightRef.current.intensity = (power / 100) * 4.0 * pulse;
+    }
+  });
+
+  if (power === 0) return null;
+
+  return (
+    <pointLight
+      ref={lightRef}
+      position={[0, 1.5, 0]}
+      color="#ea580c"
+      intensity={0}
+      distance={8}
+      decay={2}
+    />
+  );
+};
+
+// ----------------------------------------------------------------------
+// INTERACTIVE 3D VISUALIZER STAGE (ENHANCED)
+// ----------------------------------------------------------------------
+interface Interactive3DVisualizerProps {
+  power: number;
+  productType: string;
+  image: string;
+}
+
+const Interactive3DVisualizer = ({ power, productType, image }: Interactive3DVisualizerProps) => {
+  const [viewMode, setViewMode] = useState<'3d' | 'image'>('3d');
+  const [exploded, setExploded] = useState(false);
+
+  return (
+    <div className="w-full h-[360px] md:h-[480px] relative rounded-3xl overflow-hidden border border-zinc-200 bg-zinc-50/50 backdrop-blur-sm shadow-[inset_0_0_20px_rgba(0,0,0,0.03)] group">
+      {/* Left Top Status */}
+      <div className="absolute top-3 left-3 z-20 flex items-center gap-2 bg-white/95 border border-zinc-200 backdrop-blur-md px-3 py-1.5 rounded-full text-[10px] font-mono text-zinc-500 tracking-wider shadow-sm">
+        <div className={`w-2 h-2 rounded-full ${power > 0 ? 'bg-orange-600 animate-ping' : 'bg-zinc-300'}`} />
+        <span className="hidden sm:inline">
+          {viewMode === '3d' ? `3D_SIM: ${power > 0 ? 'ACTIVE' : 'STANDBY'}` : 'PHOTO'}
+        </span>
+        <span className="sm:hidden">
+          {viewMode === '3d' ? (power > 0 ? 'ACTIVE' : 'IDLE') : 'PHOTO'}
+        </span>
+      </div>
+
+      {/* Right Top Mode Switcher + Explode Toggle */}
+      <div className="absolute top-3 right-3 z-20 flex gap-1 bg-white/95 border border-zinc-200 backdrop-blur-md p-1 rounded-xl text-[9px] font-mono shadow-sm">
+        <button
+          onClick={() => setViewMode('3d')}
+          className={`px-2 py-1 rounded-lg transition-all duration-300 cursor-pointer font-bold ${
+            viewMode === '3d' ? 'bg-orange-600 text-white shadow-sm' : 'text-zinc-500 hover:text-zinc-800'
+          }`}
+        >
+          3D
+        </button>
+        <button
+          onClick={() => setViewMode('image')}
+          className={`px-2 py-1 rounded-lg transition-all duration-300 cursor-pointer font-bold ${
+            viewMode === 'image' ? 'bg-orange-600 text-white shadow-sm' : 'text-zinc-500 hover:text-zinc-800'
+          }`}
+        >
+          PHOTO
+        </button>
+        {viewMode === '3d' && (
+          <button
+            onClick={() => setExploded(!exploded)}
+            className={`px-2 py-1 rounded-lg transition-all duration-300 cursor-pointer font-bold ${
+              exploded ? 'bg-zinc-800 text-white shadow-sm' : 'text-zinc-500 hover:text-zinc-800'
+            }`}
+          >
+            EXPLODE
+          </button>
+        )}
+      </div>
+
+      <AnimatePresence mode="wait">
+        {viewMode === '3d' ? (
+          <motion.div
+            key="3d-canvas"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="w-full h-full relative"
+          >
+            <Canvas
+              camera={{ position: [0, 1.2, 6], fov: 48 }}
+              dpr={[1, 2]}
+              gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping, toneMappingExposure: 1.1 }}
+            >
+              <Environment preset="studio" />
+
+              {/* 3-Point Lighting Rig */}
+              {/* Key Light — warm, from upper-right */}
+              <directionalLight position={[8, 12, 8]} intensity={3.0} color="#fff5e6" castShadow shadow-mapSize-width={1024} shadow-mapSize-height={1024} />
+              {/* Fill Light — cool blue, from left */}
+              <directionalLight position={[-6, 4, 4]} intensity={1.2} color="#e0eaff" />
+              {/* Rim/Back Light — orange accent from behind-below */}
+              <directionalLight position={[0, -4, -6]} intensity={1.8} color="#ea580c" />
+              {/* Ambient fill */}
+              <ambientLight intensity={0.6} />
+
+              {/* Heat glow pulse */}
+              <HeatPulse power={power} />
+
+              <Float speed={1.0} rotationIntensity={0.3} floatIntensity={0.8}>
+                {productType === 'tubular' && <TubularHeater power={power} exploded={exploded} />}
+                {productType === 'cartridge' && <CartridgeHeaterModel power={power} exploded={exploded} />}
+                {productType === 'band' && <BandHeaterModel power={power} exploded={exploded} />}
+                {productType === 'immersion' && <ImmersionHeaterModel power={power} exploded={exploded} />}
+                {productType === 'thermocouple' && <ThermocoupleModel power={power} exploded={exploded} />}
+                {productType === 'scr' && <SCRControllerModel power={power} exploded={exploded} />}
+              </Float>
+
+              {/* Soft accumulated ground shadows */}
+              <ContactShadows position={[0, -2.4, 0]} opacity={0.35} scale={10} blur={2.5} far={5} color="#000000" />
+
+              {/* OrbitControls — zoom enabled, touch enabled */}
+              <OrbitControls
+                enableZoom={true}
+                minDistance={3.5}
+                maxDistance={12}
+                autoRotate={power === 0}
+                autoRotateSpeed={0.5}
+                enablePan={false}
+                maxPolarAngle={Math.PI * 0.85}
+                minPolarAngle={Math.PI * 0.1}
+              />
+            </Canvas>
+
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 text-[9px] font-mono text-zinc-400 tracking-widest uppercase pointer-events-none group-hover:text-zinc-600 transition-colors z-10">
+              <span className="hidden md:inline">◀ DRAG TO ROTATE • SCROLL TO ZOOM ▶</span>
+              <span className="md:hidden">SWIPE TO ROTATE • PINCH TO ZOOM</span>
+            </div>
+          </motion.div>
+        ) : (
+          <motion.div
+            key="photo-preview"
+            initial={{ opacity: 0, scale: 0.96 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.96 }}
+            className="absolute inset-0 flex items-center justify-center p-6 bg-zinc-100/10"
+          >
+            <div className="relative w-full h-full flex items-center justify-center overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-sm">
+              <img
+                src={image}
+                alt={`${productType} heater`}
+                className="max-w-full max-h-full object-contain drop-shadow-[0_10px_20px_rgba(0,0,0,0.1)] transition-transform duration-500 hover:scale-105"
+              />
+              <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_center,transparent_55%,rgba(0,0,0,0.03)_100%)]" />
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+};
+
+// ----------------------------------------------------------------------
+// HELPER COMPONENTS
+// ----------------------------------------------------------------------
 
 const Magnetic = ({ children, className = "" }: { children: React.ReactNode, className?: string }) => {
   const ref = useRef<HTMLDivElement>(null);
@@ -259,7 +960,7 @@ const Magnetic = ({ children, className = "" }: { children: React.ReactNode, cla
     const { height, width, left, top } = ref.current!.getBoundingClientRect();
     const middleX = clientX - (left + width / 2);
     const middleY = clientY - (top + height / 2);
-    setPosition({ x: middleX * 0.2, y: middleY * 0.2 });
+    setPosition({ x: middleX * 0.18, y: middleY * 0.18 });
   };
 
   const reset = () => {
@@ -272,7 +973,7 @@ const Magnetic = ({ children, className = "" }: { children: React.ReactNode, cla
       onMouseMove={handleMouse}
       onMouseLeave={reset}
       animate={{ x: position.x, y: position.y }}
-      transition={{ type: "spring", stiffness: 150, damping: 15, mass: 0.1 }}
+      transition={{ type: "spring", stiffness: 180, damping: 14, mass: 0.1 }}
       className={className}
     >
       {children}
@@ -281,15 +982,15 @@ const Magnetic = ({ children, className = "" }: { children: React.ReactNode, cla
 };
 
 const BackToTop = () => {
-  const { scrollY } = useScroll();
   const [visible, setVisible] = useState(false);
-  const lenis = useLenis();
 
   useEffect(() => {
-    return scrollY.on('change', (latest) => {
-      setVisible(latest > 400);
-    });
-  }, [scrollY]);
+    const handleScroll = () => {
+      setVisible(window.scrollY > 500);
+    };
+    window.addEventListener('scroll', handleScroll);
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
 
   return (
     <AnimatePresence>
@@ -298,11 +999,11 @@ const BackToTop = () => {
           initial={{ opacity: 0, scale: 0.5, y: 20 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.5, y: 20 }}
-          whileHover={{ y: -5 }}
-          onClick={() => lenis?.scrollTo(0)}
-          className="fixed bottom-8 left-8 z-[90] bg-zinc-900 text-white p-4 rounded-full shadow-2xl hover:bg-orange-600 transition-colors"
+          whileHover={{ y: -4, backgroundColor: "#ea580c" }}
+          onClick={() => window.scrollTo({ top: 0, behavior: 'auto' })}
+          className="fixed bottom-8 left-8 z-[90] bg-white border border-zinc-200 text-zinc-800 hover:text-white p-4 rounded-full shadow-lg cursor-pointer transition-colors"
         >
-          <ArrowUp className="w-6 h-6" />
+          <ArrowUp className="w-5 h-5" />
         </motion.button>
       )}
     </AnimatePresence>
@@ -312,7 +1013,7 @@ const BackToTop = () => {
 const Counter = ({ value, suffix = "" }: { value: number, suffix?: string }) => {
   const shouldReduceMotion = useReducedMotion();
   const motionValue = useMotionValue(0);
-  const springValue = useSpring(motionValue, { damping: 30, stiffness: 100 });
+  const springValue = useSpring(motionValue, { damping: 25, stiffness: 90 });
   const [display, setDisplay] = useState(0);
 
   useEffect(() => {
@@ -332,13 +1033,14 @@ const Counter = ({ value, suffix = "" }: { value: number, suffix?: string }) => 
   return <span>{display}{suffix}</span>;
 };
 
-
+// ----------------------------------------------------------------------
+// MAIN NAVIGATION BAR
+// ----------------------------------------------------------------------
 const Navbar = () => {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const location = useLocation();
-  const isHome = location.pathname === '/';
   const shouldReduceMotion = useReducedMotion();
 
   useEffect(() => {
@@ -351,305 +1053,525 @@ const Navbar = () => {
 
   return (
     <>
-    <nav className={`fixed top-4 left-1/2 -translate-x-1/2 w-[95%] max-w-7xl z-50 transition-all duration-300 bg-white/80 backdrop-blur-2xl shadow-xl py-3 px-6 border border-zinc-200 rounded-2xl`}>
-      <div className="flex justify-between items-center">
-        <motion.div initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.5 }}>
-          <Magnetic>
-            <Link to="/" className="flex items-center gap-3 group">
-              <div className="relative flex items-center justify-center w-10 h-10 rounded-xl bg-gradient-to-br from-orange-500 to-red-600 shadow-lg shadow-orange-500/30 overflow-hidden">
-                <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/stardust.png')] opacity-20 mix-blend-overlay"></div>
-                <div className="absolute inset-0 bg-gradient-to-t from-black/20 to-transparent"></div>
-                <Flame className="text-white w-6 h-6 relative z-10 group-hover:scale-110 group-hover:rotate-12 transition-transform duration-500 ease-out" />
-              </div>
-              <div className="flex flex-col justify-center">
-                <span className="font-semibold text-lg leading-none tracking-wide text-zinc-900">
-                  BHARAT
-                </span>
-                <span className="text-[10px] leading-none tracking-widest text-orange-600 uppercase mt-0.5 font-medium">
-                  Industrial Solutions
-                </span>
-              </div>
-            </Link>
-          </Magnetic>
-        </motion.div>
+      <nav className={`fixed top-4 left-1/2 -translate-x-1/2 w-[95%] max-w-7xl z-50 transition-all duration-300 py-3.5 px-6 rounded-2xl border ${
+        isScrolled 
+          ? 'bg-white/90 backdrop-blur-lg border-zinc-200/80 shadow-[0_12px_40px_rgba(0,0,0,0.06)]' 
+          : 'bg-white/60 backdrop-blur-md border-zinc-200/40 shadow-sm'
+      }`}>
+        <div className="flex justify-between items-center">
+          <motion.div initial={{ opacity: 0, y: -6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.4 }}>
+            <Magnetic>
+              <Link to="/" className="flex items-center gap-3.5 group">
+                <div className="relative flex items-center justify-center w-10.5 h-10.5 rounded-xl bg-gradient-to-br from-orange-500 to-red-650 shadow-md shadow-orange-500/10 overflow-hidden">
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/10 to-transparent"></div>
+                  <Flame className="text-white w-6 h-6 relative z-10 group-hover:scale-110 group-hover:rotate-12 transition-transform duration-500 ease-out" />
+                </div>
+                <div className="flex flex-col justify-center">
+                  <span className="font-bold text-[17px] leading-none tracking-wide text-zinc-900 group-hover:text-orange-600 transition-colors">
+                    BHARAT
+                  </span>
+                  <span className="text-[9px] leading-none tracking-widest text-zinc-500 uppercase mt-1 font-semibold">
+                    TRADING CORPORATION
+                  </span>
+                </div>
+              </Link>
+            </Magnetic>
+          </motion.div>
 
-        {/* Desktop Nav */}
-        <div className="hidden md:flex items-center gap-8">
-          {navItems.map((item, idx) => (
-            <Magnetic key={item}>
+          {/* Desktop Nav Items */}
+          <div className="hidden md:flex items-center gap-7">
+            {navItems.map((item, idx) => (
+              <Magnetic key={item}>
+                <motion.a 
+                  href={item === 'Home' ? '/' : `/#${item.toLowerCase()}`}
+                  initial={{ opacity: 0, y: -8 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.4, delay: idx * 0.08 }}
+                  onMouseEnter={() => setHoveredItem(item)}
+                  onMouseLeave={() => setHoveredItem(null)}
+                  className={`relative text-xs font-bold uppercase tracking-widest transition-colors text-zinc-650 hover:text-black px-3 py-1.5`}
+                >
+                  {item}
+                  {hoveredItem === item && !shouldReduceMotion && (
+                    <motion.span 
+                      layoutId="nav-underline"
+                      className="absolute bottom-0 left-3 right-3 h-[2px] bg-orange-600 rounded-full"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                    />
+                  )}
+                </motion.a>
+              </Magnetic>
+            ))}
+            
+            <Magnetic>
               <motion.a 
-                href={item === 'Home' ? '/' : `/#${item.toLowerCase()}`}
-                initial={{ opacity: 0, y: -10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.5, delay: idx * 0.1 }}
-                onMouseEnter={() => setHoveredItem(item)}
-                onMouseLeave={() => setHoveredItem(null)}
-                className={`relative text-sm font-medium transition-colors text-zinc-500 hover:text-zinc-900 px-2 py-1`}
+                initial={{ opacity: 0, scale: 0.9 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ duration: 0.4, delay: navItems.length * 0.08 }}
+                href="/#contact" 
+                className="bg-orange-600 hover:bg-orange-500 text-white px-5 py-2.5 rounded-xl text-xs font-bold uppercase tracking-widest transition-all shadow-md hover:shadow-orange-500/10 cursor-pointer"
               >
-                {item}
-                {hoveredItem === item && !shouldReduceMotion && (
-                  <motion.span 
-                    layoutId="nav-underline"
-                    className="absolute -bottom-1 left-0 right-0 h-[1px] bg-orange-500"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                  />
-                )}
+                Get Quote
               </motion.a>
             </Magnetic>
-          ))}
+          </div>
+
+          {/* Mobile Toggle */}
           <Magnetic>
-            <motion.a 
-              initial={{ opacity: 0, y: -10 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.5, delay: navItems.length * 0.1 }}
-              href="/#contact" 
-              className="bg-zinc-900 hover:bg-orange-500 text-white px-6 py-2.5 rounded-full text-sm font-semibold transition-all shadow-lg hover:shadow-orange-500/40"
+            <button 
+              className="md:hidden p-2 text-zinc-600 hover:text-black transition-colors cursor-pointer"
+              onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
             >
-              Get Quote
-            </motion.a>
+              {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+            </button>
           </Magnetic>
         </div>
 
-        {/* Mobile Toggle */}
-        <Magnetic>
-          <button 
-            className="md:hidden p-2"
-            onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-          >
-            {isMobileMenuOpen ? (
-              <X className={'text-zinc-900'} />
-            ) : (
-              <Menu className={'text-zinc-900'} />
-            )}
-          </button>
-        </Magnetic>
-      </div>
-
-      {/* Mobile Menu */}
-      <AnimatePresence>
-        {isMobileMenuOpen && (
-          <motion.div
-            initial={{ opacity: 0, y: -20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className="absolute top-full mt-4 left-0 right-0 bg-white border border-zinc-200 rounded-2xl p-6 flex flex-col gap-4 md:hidden shadow-2xl"
-          >
-            {['Home', 'Products', 'Calculator', 'About', 'Contact'].map((item) => (
+        {/* Mobile Dropdown Menu */}
+        <AnimatePresence>
+          {isMobileMenuOpen && (
+            <motion.div
+              initial={{ opacity: 0, y: -15 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -15 }}
+              className="absolute top-full mt-3.5 left-0 right-0 bg-white border border-zinc-200 rounded-2xl p-6 flex flex-col gap-4 md:hidden shadow-[0_20px_40px_rgba(0,0,0,0.1)]"
+            >
+              {navItems.map((item) => (
+                <a 
+                  key={item} 
+                  href={item === 'Home' ? '/' : `/#${item.toLowerCase()}`}
+                  onClick={() => setIsMobileMenuOpen(false)}
+                  className="text-sm font-bold uppercase tracking-widest text-zinc-650 hover:text-orange-600 transition-colors py-2 border-b border-zinc-100"
+                >
+                  {item}
+                </a>
+              ))}
               <a 
-                key={item} 
-                href={item === 'Home' ? '/' : `/#${item.toLowerCase()}`}
-                onClick={() => setIsMobileMenuOpen(false)}
-                className="text-lg font-bold uppercase tracking-widest text-zinc-500 hover:text-zinc-900"
+                href="/#contact" 
+                onClick={() => setIsMobileMenuOpen(false)} 
+                className="bg-orange-600 hover:bg-orange-500 text-white py-3 rounded-xl font-bold uppercase tracking-widest mt-2 text-center transition-all shadow-md cursor-pointer"
               >
-                {item}
+                Get Quote
               </a>
-            ))}
-            <a href="/#contact" onClick={() => setIsMobileMenuOpen(false)} className="bg-orange-600 text-white py-3 rounded-xl font-black uppercase tracking-widest mt-2 text-center">
-              Get Quote
-            </a>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </nav>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </nav>
     </>
   );
 };
 
-const HeatWaves = () => {
-  return (
-    <div className="absolute inset-0 overflow-hidden pointer-events-none z-0 mix-blend-screen opacity-60">
-      {/* Base gradient */}
-      <div className="absolute inset-0 bg-gradient-to-t from-orange-900/20 via-transparent to-transparent" />
-      
-      {/* Animated SVG Waves */}
-      <motion.svg 
-        className="absolute bottom-0 w-[200%] h-[60vh] min-h-[400px] text-orange-500/10 origin-bottom" 
-        viewBox="0 0 2880 320" 
-        preserveAspectRatio="none"
-        animate={{ x: ["0%", "-50%"] }}
-        transition={{ duration: 20, repeat: Infinity, ease: "linear" }}
-      >
-        <path fill="currentColor" d="M0,160 C320,300,420,300,740,160 C1060,20,1120,20,1440,160 C1760,300,1860,300,2180,160 C2500,20,2560,20,2880,160 L2880,320 L0,320 Z" />
-      </motion.svg>
-
-      <motion.svg 
-        className="absolute bottom-0 w-[200%] h-[50vh] min-h-[300px] text-red-500/10 origin-bottom" 
-        viewBox="0 0 2880 320" 
-        preserveAspectRatio="none"
-        animate={{ x: ["-50%", "0%"] }}
-        transition={{ duration: 25, repeat: Infinity, ease: "linear" }}
-      >
-        <path fill="currentColor" d="M0,160 C320,20,420,20,740,160 C1060,300,1120,300,1440,160 C1760,20,1860,20,2180,160 C2500,300,2560,300,2880,160 L2880,320 L0,320 Z" />
-      </motion.svg>
-
-      <motion.svg 
-        className="absolute bottom-0 w-[200%] h-[40vh] min-h-[200px] text-orange-600/20 origin-bottom" 
-        viewBox="0 0 2880 320" 
-        preserveAspectRatio="none"
-        animate={{ x: ["0%", "-50%"] }}
-        transition={{ duration: 15, repeat: Infinity, ease: "linear" }}
-      >
-        <path fill="currentColor" d="M0,200 C320,100,420,100,740,200 C1060,300,1120,300,1440,200 C1760,100,1860,100,2180,200 C2500,300,2560,300,2880,200 L2880,320 L0,320 Z" />
-      </motion.svg>
-      
-      {/* Heat distortion blur overlay */}
-      <motion.div 
-        animate={{ 
-          opacity: [0.3, 0.6, 0.3],
-          scaleY: [1, 1.1, 1]
-        }}
-        transition={{ duration: 4, repeat: Infinity, ease: "easeInOut" }}
-        className="absolute bottom-0 left-0 right-0 h-64 bg-gradient-to-t from-orange-500/20 to-transparent blur-3xl origin-bottom"
-      />
-    </div>
-  );
-};
-
-// Sample data for the sliders (images or text)
-const sliderSetOne = [
-  "Quantum Computing", "Neural Interfaces", "Antigravity UX", "Sub-Zero Thermals", "Biometric Encryption"
-];
-
-const sliderSetTwo = [
-  "Deep Learning", "Automated Agents", "Spatial Audio", "Holographic Displays", "Kinetic Architecture"
+// ----------------------------------------------------------------------
+// HERO SECTION WITH 3D THERMAL BENCH
+// ----------------------------------------------------------------------
+const heroSlides = [
+  {
+    id: 'tubular-heaters',
+    type: 'tubular',
+    title: 'Precision Tubular Elements',
+    subtitle: 'Custom Formed Geometries',
+    desc: 'Heavy-duty tubular heating loops insulated with compacted high-purity MgO. Engineered for direct contact heating of fluids, high-temperature air ovens, and industrial platen plates.',
+    maxPower: 4000,
+    voltage: '230V',
+    voltageVal: 230,
+    area: 110,
+    resistance: 13.2,
+    phase: '1-Phase',
+    material: 'Incoloy 800',
+    image: '/images/tubular-heater.png'
+  },
+  {
+    id: 'cartridge-heaters',
+    type: 'cartridge',
+    title: 'Swaged Cartridge Rods',
+    subtitle: 'High-Density Localized Heat',
+    desc: 'Precision-ground swaged cartridge heaters designed for tight-tolerance insertion in industrial molds, dies, and sealing bars. Offers extreme watt density and mechanical durability.',
+    maxPower: 1200,
+    voltage: '230V',
+    voltageVal: 230,
+    area: 8.5,
+    resistance: 44.0,
+    phase: '1-Phase',
+    material: 'Stainless Steel 316',
+    image: '/images/cartridge-heater.png'
+  },
+  {
+    id: 'ceramic-band-heater',
+    type: 'band',
+    title: 'Ceramic Cylinder Bands',
+    subtitle: 'High-Temp Barrel Heat',
+    desc: 'Energy-saving cylinder band elements containing interlocking steatite tiles and ceramic fiber backings. Custom-clamped to minimize radiant losses on plastic extruder barrels.',
+    maxPower: 2800,
+    voltage: '230V',
+    voltageVal: 230,
+    area: 65,
+    resistance: 18.9,
+    phase: '1-Phase',
+    material: 'Aluminized Shell',
+    image: '/images/band-heater.png'
+  },
+  {
+    id: 'immersion-heaters',
+    type: 'immersion',
+    title: 'Flanged Immersion Heaters',
+    subtitle: 'Multi-Kilowatt Fluid Boiling',
+    desc: 'Heavy-duty screw-plug or flange bundles welding multiple U-shaped elements. Designed for extreme process thermal loads, boilers, aggressive chemicals, and fuel oils.',
+    maxPower: 15000,
+    voltage: '415V',
+    voltageVal: 415,
+    area: 280,
+    resistance: 11.5,
+    phase: '3-Phase',
+    material: 'SS 316L / Titanium',
+    image: '/images/immersion-heater.png'
+  },
+  {
+    id: 'thermocouple-sensors',
+    type: 'thermocouple',
+    title: 'Type K Thermocouple Probes',
+    subtitle: 'Precision Sensing',
+    desc: 'Industrial-grade Type K thermocouple sensors with bayonet mount, ceramic sheath protection, and spring-loaded assemblies for accurate process temperature measurement up to 1200°C.',
+    maxPower: 0,
+    voltage: 'Signal',
+    voltageVal: 0,
+    area: 0.5,
+    resistance: 0,
+    phase: 'Sensor',
+    material: 'Inconel 600',
+    image: '/images/thermocouple.png'
+  },
+  {
+    id: 'scr-power-controllers',
+    type: 'scr',
+    title: 'SCR Power Controllers',
+    subtitle: 'Digital Phase Control',
+    desc: 'Solid-state SCR thyristor controllers for precise power regulation of resistive heating loads. DIN-rail mount with heatsink, LED status, and terminal block connectors rated up to 100A.',
+    maxPower: 23000,
+    voltage: '415V',
+    voltageVal: 415,
+    area: 0,
+    resistance: 0,
+    phase: '3-Phase',
+    material: 'Industrial Grade',
+    image: '/images/scr-controller.png'
+  }
 ];
 
 const Hero = () => {
+  const [activeSlideIdx, setActiveSlideIdx] = useState<number>(0);
+  const [power, setPower] = useState<number>(45);
+
+  const slide = heroSlides[activeSlideIdx];
+
+  const activePower = Math.floor((power / 100) * slide.maxPower);
+  
+  let currentVal = 0;
+  if (power > 0 && slide.voltageVal > 0) {
+    if (slide.phase === '3-Phase') {
+      currentVal = activePower / (slide.voltageVal * 1.732);
+    } else {
+      currentVal = activePower / slide.voltageVal;
+    }
+  }
+  const current = currentVal.toFixed(2);
+
+  const wattDensity = (power === 0) ? 0 : (activePower / slide.area);
+
+  let tempVal = 25;
+  if (power > 0) {
+    if (slide.type === 'tubular') tempVal = 25 + (power * 7.25);
+    else if (slide.type === 'cartridge') tempVal = 25 + (power * 7.75);
+    else if (slide.type === 'band') tempVal = 25 + (power * 6.25);
+    else if (slide.type === 'immersion') tempVal = 25 + (power * 4.25);
+    else if (slide.type === 'thermocouple') tempVal = 25 + (power * 11.75);
+    else if (slide.type === 'scr') tempVal = 25 + (power * 5.5);
+  }
+  const temperature = Math.floor(tempVal);
+
+  const maxSafeDensity = slide.type === 'cartridge' ? 120 : 35;
+  const isCritical = wattDensity > maxSafeDensity;
+  const loadStatus = power === 0 ? 'STANDBY' : isCritical ? 'OVERLOAD_WARN' : 'SECURE_HEAT';
+
+  const nextSlide = () => {
+    setActiveSlideIdx((prev) => (prev + 1) % heroSlides.length);
+  };
+  const prevSlide = () => {
+    setActiveSlideIdx((prev) => (prev - 1 + heroSlides.length) % heroSlides.length);
+  };
+
+  const sliderSetOne = [
+    "Tubular Heaters", "Band Heaters", "Cartridge Heaters", "Coil Elements", "Silicone Banding", "Alkaline Immersion"
+  ];
+  
+  const sliderSetTwo = [
+    "MSME Registered", "Make In India", "Dielectric Strength Tested", "Established 1995", "100% Quality Guaranteed"
+  ];
+
   return (
-    <section id="home" className="relative w-full h-screen bg-neutral-950 text-white overflow-hidden flex flex-col justify-between p-6 md:p-12">
+    <section id="home" className="relative w-full min-h-screen bg-white text-zinc-900 overflow-hidden pt-28 pb-16 px-6 md:px-12 flex flex-col justify-between">
       
-      {/* BACKGROUND GRAPHIC LINES */}
-      <div className="absolute inset-0 bg-[linear-gradient(to_right,#1f1f1f_1px,transparent_1px),linear-gradient(to_bottom,#1f1f1f_1px,transparent_1px)] bg-[size:4rem_4rem] [mask-image:radial-gradient(ellipse_60%_50%_at_50%_50%,#000_70%,transparent_100%)] opacity-30 pointer-events-none" />
-
-      {/* HEADER NAV */}
-      <header className="relative z-30 flex justify-between items-center w-full">
-        <span className="text-xs tracking-[0.3em] font-bold uppercase text-neutral-400">ANTIGRAVITY // LABS</span>
-        <span className="text-xs tracking-widest text-neutral-500 font-mono">SYS_STATUS: ACTIVE</span>
-      </header>
-
-      {/* MAIN HERO CENTERPIECE */}
-      <div className="relative w-full flex-1 flex flex-col justify-center items-center my-8">
-        
-        {/* ================= BACKGROUND CROSS SLIDERS ================= */}
-        <div className="absolute inset-0 flex flex-col justify-center gap-8 pointer-events-none overflow-hidden select-none opacity-40 mix-blend-screen z-10">
-          
-          {/* Left-to-Right Slider */}
-          <div className="flex whitespace-nowrap rotate-[-6deg] scale-105">
-            <motion.div 
-              initial={{ x: 0 }}
-              animate={{ x: "-50%" }}
-              transition={{ ease: "linear", duration: 20, repeat: Infinity }}
-              className="flex gap-16 pr-16 text-4xl md:text-7xl font-black uppercase tracking-tighter text-transparent stroke-text"
-            >
-              {window.innerWidth > 0 && [...sliderSetOne, ...sliderSetOne].map((text, idx) => (
-                <span key={idx} className="block">{text} —</span>
-              ))}
-            </motion.div>
-          </div>
-
-          {/* Right-to-Left Slider */}
-          <div className="flex whitespace-nowrap rotate-[4deg] scale-105">
-            <motion.div 
-              initial={{ x: "-50%" }}
-              animate={{ x: 0 }}
-              transition={{ ease: "linear", duration: 25, repeat: Infinity }}
-              className="flex gap-16 pr-16 text-4xl md:text-7xl font-black uppercase tracking-tighter text-neutral-800"
-            >
-              {[...sliderSetTwo, ...sliderSetTwo].map((text, idx) => (
-                <span key={idx} className="block text-neutral-700/50">{text} //</span>
-              ))}
-            </motion.div>
-          </div>
-        </div>
-
-        {/* ================= THE CURVY TV SHAPE FRAME ================= */}
-        {/* Uses CSS squircle/bulged framing and radical shadows for a physical glass depth effect */}
-        <motion.div 
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 1, scale: 1 }}
-          transition={{ duration: 1.2, ease: [0.16, 1, 0.3, 1] }}
-          className="relative z-20 w-full max-w-[340px] sm:max-w-[500px] md:max-w-[720px] aspect-[4/3] bg-neutral-900/40 backdrop-blur-md border border-neutral-800 rounded-[2.5rem] md:rounded-[4rem] p-4 md:p-6 shadow-[0_0_80px_rgba(0,0,0,0.8),inset_0_0_40px_rgba(255,255,255,0.05)] overflow-hidden"
-          style={{
-            // Mimics a classic bulbous/curved CRT cathode terminal layout
-            clipPath: 'polygon(6% 0%, 94% 0%, 100% 8%, 100% 92%, 94% 100%, 6% 100%, 0% 92%, 0% 8%)',
-          }}
-        >
-          {/* Inner Curved TV Screen Glass Layer */}
-          <div className="relative w-full h-full bg-black rounded-[1.5rem] md:rounded-[2.5rem] overflow-hidden flex flex-col justify-between p-6 md:p-10 border border-neutral-800/60 shadow-inner">
-            
-            {/* CRT Phosphor Scanline/Glow Effects */}
-            <div className="absolute inset-0 pointer-events-none bg-[linear-gradient(rgba(18,16,16,0)_50%,rgba(0,0,0,0.25)_50%),linear-gradient(90deg,rgba(255,0,0,0.06),rgba(0,255,0,0.02),rgba(0,0,255,0.06))] bg-[size:100%_4px,3px_100%] z-30" />
-            
-            {/* Ambient Screen Vignette */}
-            <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_center,transparent_20%,rgba(0,0,0,0.8)_100%)] z-20" />
-
-            {/* Screen Content: Top Info */}
-            <div className="relative z-10 flex justify-between items-center text-[10px] md:text-xs font-mono text-neutral-400 tracking-wider">
-              <div>CH_01 // AG_PROT_V.4</div>
-              <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            </div>
-
-            {/* Screen Content: Core Bold Header */}
-            <div className="relative z-10 my-auto max-w-md">
-              <h1 className="text-2xl sm:text-4xl md:text-5xl font-bold tracking-tight leading-none uppercase mb-4 text-neutral-100 font-sans">
-                Defying <span className="text-neutral-400 italic font-serif lowercase">the</span> Heavy.
-              </h1>
-              <p className="text-xs md:text-sm text-neutral-400 font-mono max-w-xs leading-relaxed">
-                Experience interface architecture engineered completely without friction constraints.
-              </p>
-            </div>
-
-            {/* Screen Content: Bottom Interaction */}
-            <div className="relative z-10 flex justify-between items-end">
-              <button className="text-xs md:text-sm font-mono border border-neutral-700 bg-neutral-900 hover:bg-white hover:text-black transition-all duration-300 px-4 py-2 rounded-full tracking-wide">
-                INITIALIZE_CORE
-              </button>
-              <span className="text-[10px] font-mono text-neutral-600 hidden sm:inline">LN_29.97_FPS</span>
-            </div>
-          </div>
-        </motion.div>
+      <div className="absolute inset-0 tech-grid opacity-[0.05] pointer-events-none" />
+      
+      <div className="relative z-10 flex justify-between items-center w-full border-b border-zinc-200 pb-4 mb-6 text-[11px] font-mono text-zinc-500 tracking-[0.2em] uppercase font-bold">
+        <span>SYS_MODEL: SIM_SERIES_V4</span>
+        <span>LOCATION: GREATER NOIDA, IN</span>
+        <span className="hidden sm:inline text-orange-600/80 animate-pulse">● LIVE_ELEMENT_SIMULATOR</span>
       </div>
 
-      {/* FOOTER METRICS */}
-      <footer className="relative z-30 w-full flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 text-xs font-mono text-neutral-500 border-t border-neutral-900 pt-4">
-        <div className="flex gap-6">
-          <div><span className="text-neutral-600">PITCH:</span> 0.00°</div>
-          <div><span className="text-neutral-600">ROLL:</span> 0.00°</div>
-          <div><span className="text-neutral-600">ALT:</span> 442.1m</div>
+      {/* Product Slide Selector Tabs */}
+      <div className="relative z-20 flex flex-wrap gap-2 mb-6 bg-zinc-50 p-1.5 border border-zinc-200 rounded-2xl w-fit shadow-sm">
+        {heroSlides.map((s, idx) => {
+          const shortNames = ["Tubular", "Cartridge", "Band", "Immersion", "Sensor", "SCR"];
+          return (
+            <button
+              key={s.id}
+              onClick={() => { setActiveSlideIdx(idx); }}
+              className={`px-3.5 sm:px-4 py-2 rounded-xl text-[10px] font-mono font-bold uppercase tracking-wider transition-all duration-300 cursor-pointer ${
+                activeSlideIdx === idx 
+                  ? 'bg-orange-600 text-white shadow-md shadow-orange-500/10' 
+                  : 'text-zinc-650 hover:text-black hover:bg-zinc-200/50'
+              }`}
+            >
+              <span className="sm:hidden">{shortNames[idx]}</span>
+              <span className="hidden sm:inline">{s.subtitle}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="relative z-10 w-full max-w-7xl mx-auto flex-grow grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-center my-auto">
+        
+        {/* Block 1: Text Header */}
+        <div className="lg:col-span-5 lg:col-start-1 lg:row-start-1 flex flex-col justify-center min-h-[140px]">
+          <div className="space-y-3">
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={slide.id}
+                initial={{ opacity: 0, x: -20 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 20 }}
+                transition={{ duration: 0.3 }}
+                className="space-y-2.5"
+              >
+                <span className="text-[10px] font-mono font-extrabold tracking-[0.25em] text-orange-600 uppercase">
+                  {slide.subtitle}
+                </span>
+                <h2 className="text-3xl md:text-4xl font-black text-black tracking-tight uppercase leading-tight font-sans">
+                  {slide.title}
+                </h2>
+                <p className="text-xs md:text-sm text-zinc-600 leading-relaxed max-w-md">
+                  {slide.desc}
+                </p>
+              </motion.div>
+            </AnimatePresence>
+          </div>
         </div>
-        <p className="max-w-xs sm:text-right text-[11px] leading-normal text-neutral-600">
-          DESIGNED FOR IMMERSIVE PERSPECTIVES. ALL RIGHTS RESERVED © 2026.
+
+        {/* Block 2: 3D Elements Slider Workbench Viewer (Mobile: 2nd, Desktop: Right side spanned) */}
+        <div className="lg:col-span-7 lg:col-start-6 lg:row-start-1 lg:row-span-2 flex flex-col items-center justify-center relative w-full group">
+          <div className="relative w-full">
+            <Interactive3DVisualizer power={power} productType={slide.type} image={slide.image} />
+
+            {/* Slider Navigation Arrows */}
+            <button 
+              onClick={prevSlide}
+              className="absolute left-4 top-1/2 -translate-y-1/2 bg-white/90 hover:bg-orange-600 border border-zinc-200 text-zinc-800 hover:text-white p-3 rounded-full transition-all duration-300 z-20 opacity-40 group-hover:opacity-100 shadow-lg cursor-pointer"
+            >
+              <ChevronLeft className="w-5 h-5" />
+            </button>
+            <button 
+              onClick={nextSlide}
+              className="absolute right-4 top-1/2 -translate-y-1/2 bg-white/90 hover:bg-orange-600 border border-zinc-200 text-zinc-800 hover:text-white p-3 rounded-full transition-all duration-300 z-20 opacity-40 group-hover:opacity-100 shadow-lg cursor-pointer"
+            >
+              <ChevronRight className="w-5 h-5" />
+            </button>
+          </div>
+
+          {/* Indicator Bullets */}
+          <div className="flex gap-2 mt-4">
+            {heroSlides.map((_, idx) => (
+              <button
+                key={idx}
+                onClick={() => setActiveSlideIdx(idx)}
+                className={`h-1 rounded-full transition-all duration-300 cursor-pointer ${
+                  activeSlideIdx === idx ? 'w-8 bg-orange-500' : 'w-2 bg-zinc-200 hover:bg-zinc-300'
+                }`}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Block 3: Curved TV Screen / Control Console (Mobile: 3rd, Desktop: Left side row 2) */}
+        <div className="lg:col-span-5 lg:col-start-1 lg:row-start-2 flex flex-col gap-6">
+          <motion.div 
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.8 }}
+            className="relative w-full aspect-[4/3] sm:aspect-[1.35] bg-zinc-50 border border-zinc-200 rounded-[2.5rem] p-4 shadow-xl overflow-hidden"
+            style={{
+              clipPath: 'polygon(5% 0%, 95% 0%, 100% 7%, 100% 93%, 95% 100%, 5% 100%, 0% 93%, 0% 7%)',
+            }}
+          >
+            {/* Curved Screen Glass Reflections and Scanlines - CRT Screen is dark for laboratory instrument aesthetic */}
+            <div className="absolute inset-0 pointer-events-none crt-screen-overlay z-30 opacity-20" />
+            <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_center,transparent_30%,rgba(0,0,0,0.85)_100%)] z-20" />
+
+            <div className="relative w-full h-full bg-zinc-950 rounded-[1.6rem] overflow-hidden flex flex-col justify-between p-5 border border-zinc-900/60 shadow-inner z-10">
+              
+              <div className="flex justify-between items-center text-[9px] font-mono text-zinc-500 tracking-wider">
+                <div className="flex items-center gap-1.5">
+                  <span className={`w-1.5 h-1.5 rounded-full ${isCritical ? 'bg-red-500 animate-ping' : 'bg-green-500 animate-pulse'}`} />
+                  BTC_MONITOR // CORE_{slide.type.toUpperCase()}
+                </div>
+                <div>SHEATH: {slide.material}</div>
+              </div>
+
+              <div className="my-auto space-y-3.5">
+                <div className="flex justify-between items-baseline font-mono">
+                  <span className="text-[10px] text-zinc-500">THERMAL_LEVEL:</span>
+                  <span className="text-2xl font-bold tracking-tight text-zinc-100">
+                    {temperature} <span className="text-sm font-semibold text-orange-500">°C</span>
+                  </span>
+                </div>
+                
+                <div className="grid grid-cols-2 gap-3 border-y border-zinc-900/80 py-3">
+                  <div className="space-y-0.5 font-mono">
+                    <div className="text-[8px] text-zinc-500 uppercase">ACTIVE_LOAD</div>
+                    <div className="text-sm font-bold text-zinc-200">
+                      {activePower} <span className="text-[10px] text-zinc-400">W</span>
+                    </div>
+                  </div>
+                  <div className="space-y-0.5 font-mono">
+                    <div className="text-[8px] text-zinc-500 uppercase">LINE_CURRENT</div>
+                    <div className="text-sm font-bold text-zinc-200">
+                      {current} <span className="text-[10px] text-zinc-400">A</span>
+                    </div>
+                  </div>
+                  <div className="space-y-0.5 font-mono">
+                    <div className="text-[8px] text-zinc-500 uppercase">WATT_DENSITY</div>
+                    <div className={`text-sm font-bold ${isCritical ? 'text-red-400' : 'text-zinc-200'}`}>
+                      {wattDensity.toFixed(1)} <span className="text-[10px] text-zinc-400">W/in²</span>
+                    </div>
+                  </div>
+                  <div className="space-y-0.5 font-mono">
+                    <div className="text-[8px] text-zinc-500 uppercase">CIRCUIT_SETUP</div>
+                    <div className="text-[11px] font-bold text-zinc-350 mt-0.5">
+                      {slide.voltage} // {slide.phase}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex justify-between items-center font-mono text-[9px]">
+                  <span className="text-zinc-500">QC_STATUS_RATING:</span>
+                  <span className={`px-2 py-0.5 rounded text-[8px] font-bold ${
+                    power === 0 ? 'bg-zinc-800 text-zinc-400' :
+                    isCritical ? 'bg-red-950 text-red-500 border border-red-800/40 animate-pulse' :
+                    'bg-green-950 text-green-400 border border-green-800/40'
+                  }`}>
+                    {loadStatus}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 mt-1">
+                <div className="flex justify-between text-[9px] font-mono text-zinc-500">
+                  <span>ELEMENT_LOAD_LEVEL</span>
+                  <span className="text-orange-500 font-bold">{power}%</span>
+                </div>
+                <input 
+                  type="range" 
+                  min="0" 
+                  max="100" 
+                  value={power} 
+                  onChange={(e) => setPower(parseInt(e.target.value))}
+                  className="w-full h-1 bg-zinc-850 rounded-lg appearance-none cursor-pointer accent-orange-500 focus:outline-none"
+                />
+              </div>
+
+            </div>
+          </motion.div>
+
+          <div className="flex gap-4 pt-2">
+            <Link to={`/product/${slide.id}`} className="bg-zinc-900 border border-zinc-800 hover:border-orange-500 hover:bg-orange-950/20 text-white px-5 py-3 rounded-xl text-xs font-bold uppercase tracking-widest transition-all text-center flex-1">
+              Configure Specs
+            </Link>
+            <a href="#contact" className="bg-orange-600 hover:bg-orange-500 text-white px-5 py-3 rounded-xl text-xs font-bold uppercase tracking-widest transition-all cursor-pointer text-center flex-1">
+              Request Quote
+            </a>
+          </div>
+        </div>
+      </div>
+
+      {/* Background Marquee Cross Sliders with Industrial Copy */}
+      <div className="absolute inset-0 flex flex-col justify-center gap-16 pointer-events-none overflow-hidden select-none opacity-[0.06] mix-blend-multiply z-0">
+        
+        {/* Left-to-Right Loop */}
+        <div className="flex whitespace-nowrap rotate-[-3deg] scale-105">
+          <motion.div 
+            initial={{ x: 0 }}
+            animate={{ x: "-50%" }}
+            transition={{ ease: "linear", duration: 30, repeat: Infinity }}
+            className="flex gap-16 pr-16 text-5xl md:text-7xl font-black uppercase tracking-tighter stroke-text-amber"
+          >
+            {[...sliderSetOne, ...sliderSetOne].map((text, idx) => (
+              <span key={idx} className="block">{text} —</span>
+            ))}
+          </motion.div>
+        </div>
+
+        {/* Right-to-Left Loop */}
+        <div className="flex whitespace-nowrap rotate-[2deg] scale-105">
+          <motion.div 
+            initial={{ x: "-50%" }}
+            animate={{ x: 0 }}
+            transition={{ ease: "linear", duration: 35, repeat: Infinity }}
+            className="flex gap-16 pr-16 text-5xl md:text-7xl font-black uppercase tracking-tighter text-zinc-100"
+          >
+            {[...sliderSetTwo, ...sliderSetTwo].map((text, idx) => (
+              <span key={idx} className="block text-zinc-200/50">{text} //</span>
+            ))}
+          </motion.div>
+        </div>
+      </div>
+
+      {/* Screen Footer Metrics */}
+      <footer className="relative z-10 w-full flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 text-xs font-mono text-zinc-500 border-t border-zinc-200 pt-4 mt-8">
+        <div className="flex gap-6">
+          <div><span className="text-zinc-800 font-bold">INSULATION:</span> 99.98% MgO</div>
+          <div><span className="text-zinc-800 font-bold">ALLOY:</span> INCOLOY_800</div>
+          <div><span className="text-zinc-800 font-bold">DIELECTRIC:</span> 1.5 kV</div>
+        </div>
+        <p className="max-w-xs sm:text-right text-[11px] leading-normal text-zinc-500">
+          BHARAT TRADING CORPORATION. ESTD 1995.
         </p>
       </footer>
-
-      {/* STYLES FOR OUTLINE TEXT MARQUEE */}
-      <style>{`
-        .stroke-text {
-          -webkit-text-stroke: 1px rgba(255, 255, 255, 0.15);
-        }
-      `}</style>
     </section>
   );
 };
 
+// ----------------------------------------------------------------------
+// TRUST METRICS BAR
+// ----------------------------------------------------------------------
 const TrustBar = () => {
   const stats = [
-    { value: '30+', label: 'Years Experience' },
-    { value: '1000+', label: 'Clients Served' },
-    { value: '26+', label: 'Product Lines' },
-    { value: 'PAN India', label: 'Delivery Network' },
+    { value: 30, label: 'Years Experience', suffix: '+' },
+    { value: 1000, label: 'B2B Clients Served', suffix: '+' },
+    { value: 26, label: 'Product Lines Developed', suffix: '+' },
+    { value: 100, label: 'Quality Testing Pass', suffix: '%' },
   ];
   
   return (
-    <div className="bg-white border-y border-zinc-200 py-6 relative z-20">
+    <div className="bg-zinc-50 border-y border-zinc-250 py-10 relative z-20 shadow-sm">
       <div className="max-w-7xl mx-auto px-6">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
           {stats.map((stat, idx) => (
             <div key={idx} className="text-center">
-              <div className="text-2xl font-bold text-zinc-900">{stat.value}</div>
-              <div className="text-xs text-zinc-500 mt-1">{stat.label}</div>
+              <div className="text-3xl md:text-4xl font-black text-black tracking-tight">
+                <Counter value={stat.value} suffix={stat.suffix} />
+              </div>
+              <div className="text-xs uppercase tracking-widest text-zinc-500 mt-2 font-semibold">{stat.label}</div>
             </div>
           ))}
         </div>
@@ -658,42 +1580,42 @@ const TrustBar = () => {
   );
 };
 
-const MagneticCard = ({ children, className }: { children: React.ReactNode, className?: string }) => {
-  const x = useMotionValue(0);
-  const y = useMotionValue(0);
+// ----------------------------------------------------------------------
+// SPOTLIGHT CARD COMPONENT FOR BENTO LAYOUTS
+// ----------------------------------------------------------------------
+const SpotlightCard = ({ children, className }: { children: React.ReactNode, className?: string }) => {
+  const mouseX = useMotionValue(0);
+  const mouseY = useMotionValue(0);
   const shouldReduceMotion = useReducedMotion();
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (shouldReduceMotion) return;
     const rect = e.currentTarget.getBoundingClientRect();
-    const centerX = rect.left + rect.width / 2;
-    const centerY = rect.top + rect.height / 2;
-    const mouseX = e.clientX - centerX;
-    const mouseY = e.clientY - centerY;
-    x.set(mouseX);
-    y.set(mouseY);
+    mouseX.set(e.clientX - rect.left);
+    mouseY.set(e.clientY - rect.top);
   };
 
-  const handleMouseLeave = () => {
-    x.set(0);
-    y.set(0);
-  };
-
-  const rotateX = useTransform(y, [-100, 100], [8, -8]);
-  const rotateY = useTransform(x, [-100, 100], [-8, 8]);
+  const background = useMotionTemplate`radial-gradient(350px circle at ${mouseX}px ${mouseY}px, rgba(249, 115, 22, 0.05), transparent 80%)`;
 
   return (
     <motion.div
       onMouseMove={handleMouseMove}
-      onMouseLeave={handleMouseLeave}
-      style={{ rotateX, rotateY, transformPerspective: 1000 }}
-      className={className}
+      className={`relative overflow-hidden ${className}`}
     >
+      {!shouldReduceMotion && (
+        <motion.div
+          className="pointer-events-none absolute -inset-px opacity-0 transition duration-500 group-hover:opacity-100"
+          style={{ background }}
+        />
+      )}
       {children}
     </motion.div>
   );
 };
 
+// ----------------------------------------------------------------------
+// BENTO GRID PRODUCT CATALOG
+// ----------------------------------------------------------------------
 const Products = () => {
   const [activeCategory, setActiveCategory] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
@@ -701,7 +1623,7 @@ const Products = () => {
 
   useEffect(() => {
     setIsLoading(true);
-    const timer = setTimeout(() => setIsLoading(false), 600);
+    const timer = setTimeout(() => setIsLoading(false), 400);
     return () => clearTimeout(timer);
   }, [activeCategory, searchQuery]);
 
@@ -713,119 +1635,122 @@ const Products = () => {
   });
 
   return (
-    <section id="products" className="py-32 relative bg-zinc-50 border-t border-zinc-200">
+    <section id="products" className="py-32 relative border-t border-zinc-200 bg-white">
       <div className="max-w-7xl mx-auto px-6 relative z-10">
+        
         <div className="text-center max-w-3xl mx-auto mb-20">
-          <h2 className="text-orange-600 font-semibold text-xs uppercase tracking-wider mb-3">Our Catalog</h2>
-          <h3 className="text-3xl md:text-4xl font-bold text-zinc-900 mb-6">Industrial Heating Solutions</h3>
-          <p className="text-zinc-600 text-lg mb-10">
-            From standard components to custom-engineered systems, we provide the right heat for your specific application.
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-orange-50 border border-orange-200 text-xs font-semibold uppercase tracking-wider text-orange-600 mb-4 shadow-sm">
+            <Award className="w-3.5 h-3.5" /> High-Performance Catalog
+          </div>
+          <h2 className="text-3xl md:text-5xl font-black text-black uppercase tracking-tight mb-6">
+            Industrial Heating Elements
+          </h2>
+          <p className="text-zinc-600 text-sm md:text-base max-w-2xl mx-auto leading-relaxed">
+            Discover our comprehensive range of custom-engineered elements built for extreme environments and validated through strict insulation diagnostics.
           </p>
 
-          {/* Search and Filter UI */}
-          <div className="flex flex-col md:flex-row gap-6 items-center justify-between bg-white shadow-xl p-4 rounded-3xl border border-zinc-200">
+          {/* Filtering Console Panel */}
+          <div className="mt-12 flex flex-col lg:flex-row gap-6 items-center justify-between bg-zinc-50 border border-zinc-200 p-4 rounded-3xl shadow-sm">
             <div className="flex flex-wrap gap-2 items-center">
               {PRODUCT_CATEGORIES.map(category => (
                 <button
                   key={category}
                   onClick={() => setActiveCategory(category)}
-                  className={`px-5 py-2.5 rounded-full text-xs font-semibold uppercase tracking-wider transition-all ${
+                  className={`px-4.5 py-2 rounded-xl text-xs font-bold uppercase tracking-wider transition-all border cursor-pointer ${
                     activeCategory === category 
-                      ? 'bg-orange-600 text-white shadow-lg shadow-orange-600/20' 
-                      : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 border border-zinc-200'
+                      ? 'bg-orange-600 text-white border-orange-500 shadow-md shadow-orange-600/10' 
+                      : 'bg-white text-zinc-600 border-zinc-200 hover:bg-zinc-100 hover:text-black shadow-sm'
                   }`}
                 >
                   {category}
                 </button>
               ))}
-              <div className="ml-2 px-4 py-2 bg-orange-50 text-orange-600 rounded-full text-xs font-medium border border-orange-200">
+              <div className="ml-2 px-3 py-1.5 bg-orange-50 text-orange-600 rounded-full text-xs font-bold border border-orange-200 shadow-sm">
                 <Counter value={filteredProducts.length} /> products
               </div>
             </div>
-            <div className="relative w-full md:w-80">
+            
+            <div className="relative w-full lg:w-72">
               <input
                 type="text"
-                placeholder="Search products..."
+                placeholder="Search element catalog..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full bg-zinc-50 border border-zinc-200 rounded-full px-6 py-3 text-sm text-zinc-900 placeholder-zinc-400 focus:outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 transition-all"
+                className="w-full bg-white border border-zinc-200 rounded-xl px-5 py-3 text-xs text-zinc-800 placeholder-zinc-400 focus:outline-none focus:border-orange-500 focus:ring-4 focus:ring-orange-500/5 transition-all font-mono"
               />
-              <div className="absolute right-5 top-1/2 -translate-y-1/2 text-zinc-400">
+              <div className="absolute right-4 top-1/2 -translate-y-1/2 text-zinc-400">
                 <Settings className="w-4 h-4" />
               </div>
             </div>
           </div>
         </div>
 
+        {/* Bento Product Grid */}
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-8">
           {isLoading ? (
             [...Array(6)].map((_, i) => (
-              <div key={i} className="bg-white rounded-3xl overflow-hidden border border-zinc-200 flex flex-col h-[500px] animate-pulse shadow-sm">
-                <div className="h-64 bg-zinc-100 w-full"></div>
-                <div className="p-8 flex flex-col flex-grow">
-                  <div className="h-6 bg-white/10 rounded w-3/4 mb-4"></div>
-                  <div className="h-4 bg-white/10 rounded w-full mb-2"></div>
-                  <div className="h-4 bg-white/10 rounded w-5/6 mb-6"></div>
-                  <div className="space-y-2 mb-8 flex-grow">
-                    <div className="h-3 bg-white/10 rounded w-1/2"></div>
-                    <div className="h-3 bg-white/10 rounded w-2/3"></div>
-                    <div className="h-3 bg-white/10 rounded w-1/3"></div>
-                  </div>
-                  <div className="flex gap-3 mt-auto">
-                    <div className="h-10 bg-white/10 rounded-xl flex-1"></div>
-                    <div className="h-10 bg-white/10 rounded-xl flex-1"></div>
-                  </div>
+              <div key={i} className="bg-zinc-50 rounded-3xl overflow-hidden border border-zinc-200 flex flex-col h-[480px] animate-pulse">
+                <div className="h-56 bg-zinc-200 w-full" />
+                <div className="p-8 flex flex-col flex-grow space-y-4">
+                  <div className="h-6 bg-zinc-200 rounded w-3/4" />
+                  <div className="h-4 bg-zinc-200 rounded w-full" />
+                  <div className="h-4 bg-zinc-200 rounded w-5/6" />
                 </div>
               </div>
             ))
           ) : (
             <AnimatePresence mode="popLayout">
-              {filteredProducts.map((product, idx) => (
+              {filteredProducts.map((product) => (
                 <motion.div
                   key={product.id}
                   layout
-                  initial={{ opacity: 0, scale: 0.95 }}
+                  initial={{ opacity: 0, scale: 0.96 }}
                   animate={{ opacity: 1, scale: 1 }}
-                  exit={{ opacity: 0, scale: 0.95 }}
-                  transition={{ duration: 0.3 }}
+                  exit={{ opacity: 0, scale: 0.96 }}
+                  transition={{ duration: 0.4 }}
                 >
-                  <SpotlightCard className="group bg-white rounded-3xl overflow-hidden border border-zinc-200 hover:border-orange-500 transition-all flex flex-col h-full shadow-xl">
-                    <div className="h-64 overflow-hidden relative">
+                  <SpotlightCard className="group bg-zinc-50 hover:bg-white rounded-3xl overflow-hidden border border-zinc-200 hover:border-orange-500/30 shadow-md hover:shadow-xl transition-all duration-300 flex flex-col h-full relative">
+                    
+                    <div className="h-56 overflow-hidden relative">
                       <img 
                         src={product.image} 
                         alt={product.name} 
-                        className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-1000 ease-[0.22,1,0.36,1]"
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000 ease-[0.22,1,0.36,1]"
                         referrerPolicy="no-referrer"
                       />
-                      <div className="absolute inset-0 bg-gradient-to-t from-zinc-900/60 via-transparent to-transparent"></div>
-                      <div className="absolute top-4 left-4 bg-orange-600/90 backdrop-blur text-white px-3 py-1.5 rounded-full text-[10px] font-semibold uppercase tracking-wider">
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/40 via-transparent to-transparent"></div>
+                      <div className="absolute top-4 left-4 bg-white/90 border border-zinc-200/85 text-zinc-700 px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider shadow-sm">
                         {product.category}
                       </div>
                     </div>
-                    <div className="p-8 flex flex-col flex-grow relative z-10">
-                      <h4 className="text-xl font-semibold text-zinc-900 mb-3">{product.name}</h4>
-                      <p className="text-zinc-600 mb-6 line-clamp-2 text-sm leading-relaxed">
+
+                    <div className="p-7 flex flex-col flex-grow relative z-10">
+                      <h4 className="text-base font-bold text-zinc-900 mb-2 tracking-wide uppercase font-mono">{product.name}</h4>
+                      <p className="text-zinc-650 mb-6 line-clamp-2 text-xs leading-relaxed">
                         {product.description}
                       </p>
-                      <ul className="space-y-2 mb-8 flex-grow">
+                      
+                      <ul className="space-y-2.5 mb-7 flex-grow border-t border-zinc-200/80 pt-4">
                         {product.features.map((feature, fIdx) => (
-                          <li key={fIdx} className="flex items-center gap-3 text-sm text-zinc-600">
-                            <ChevronRight className="w-3 h-3 text-orange-500 shrink-0" /> {feature}
+                          <li key={fIdx} className="flex items-center gap-2.5 text-xs text-zinc-600">
+                            <ChevronRight className="w-3.5 h-3.5 text-orange-600 shrink-0" />
+                            <span>{feature}</span>
                           </li>
                         ))}
                       </ul>
-                      <div className="flex gap-3 mt-auto">
+
+                      <div className="flex gap-3.5 mt-auto">
                         <Link 
                           to={`/product/${product.id}`}
-                          className="flex-1 text-center py-3.5 rounded-xl bg-orange-600 text-white font-semibold text-sm hover:bg-orange-700 transition-all"
+                          className="flex-1 text-center py-3 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs uppercase tracking-wider transition-all shadow-md shadow-orange-600/10 flex items-center justify-center gap-2 cursor-pointer"
                         >
                           View Specs
                         </Link>
                         <a 
-                          href={`https://wa.me/${COMPANY_DETAILS.phone.replace(/[\s-]/g, '')}?text=Hi, I have a query regarding ${encodeURIComponent(product.name)}`}
+                          href={`https://wa.me/${COMPANY_DETAILS.phone.replace(/[\s-]/g, '')}?text=Hi, I have a professional query regarding the ${encodeURIComponent(product.name)}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="flex-1 text-center py-3.5 rounded-xl bg-zinc-100 text-zinc-900 font-medium text-sm border border-zinc-200 hover:bg-zinc-200 transition-all flex items-center justify-center gap-2"
+                          className="flex-1 text-center py-3 rounded-xl bg-white hover:bg-zinc-50 text-zinc-750 border border-zinc-200 font-bold text-xs uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-sm"
                         >
                           WhatsApp
                         </a>
@@ -839,102 +1764,125 @@ const Products = () => {
         </div>
 
         {filteredProducts.length === 0 && (
-          <div className="text-center py-20">
-            <div className="text-zinc-400 mb-4">No products found matching your criteria.</div>
+          <div className="text-center py-20 border border-dashed border-zinc-200 rounded-3xl mt-8 bg-zinc-50/50">
+            <div className="text-zinc-500 text-sm mb-4">No matching heating elements found.</div>
             <button 
               onClick={() => { setActiveCategory('All'); setSearchQuery(''); }}
-              className="text-orange-600 font-bold hover:underline"
+              className="text-orange-600 font-bold text-xs uppercase tracking-widest hover:underline cursor-pointer"
             >
-              Clear all filters
+              Reset Filters
             </button>
           </div>
         )}
+
       </div>
     </section>
   );
 };
 
-const SpotlightCard = ({ children, className }: { children: React.ReactNode, className?: string, key?: React.Key }) => {
-  const mouseX = useMotionValue(0);
-  const mouseY = useMotionValue(0);
-  const shouldReduceMotion = useReducedMotion();
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (shouldReduceMotion) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    mouseX.set(e.clientX - rect.left);
-    mouseY.set(e.clientY - rect.top);
-  };
-
-  const background = useMotionTemplate`radial-gradient(400px circle at ${mouseX}px ${mouseY}px, rgba(234, 88, 12, 0.05), transparent 80%)`;
-
+// ----------------------------------------------------------------------
+// FEATURED PRODUCTS MARQUEE STRIP
+// ----------------------------------------------------------------------
+const ProductMarquee = () => {
   return (
-    <motion.div
-      onMouseMove={handleMouseMove}
-      className={`relative overflow-hidden ${className}`}
-    >
-      {!shouldReduceMotion && (
-        <motion.div
-          className="pointer-events-none absolute -inset-px opacity-0 transition duration-300 group-hover:opacity-100"
-          style={{ background }}
-        />
-      )}
-      {children}
-    </motion.div>
+    <section className="py-20 bg-zinc-50/50 border-t border-zinc-200 overflow-hidden relative">
+      <div className="max-w-7xl mx-auto px-6 mb-12 text-center">
+        <div className="text-[10px] tracking-[0.22em] text-orange-600 uppercase mb-2 font-mono font-bold">Continuous Flow</div>
+        <h3 className="text-2xl md:text-3xl font-black text-black uppercase tracking-tight">Featured Manufacturing Range</h3>
+      </div>
+      
+      <div className="relative flex overflow-x-hidden">
+        {/* Mirror edge fades */}
+        <div className="absolute top-0 left-0 w-16 md:w-56 h-full bg-gradient-to-r from-white to-transparent z-10 pointer-events-none"></div>
+        <div className="absolute top-0 right-0 w-16 md:w-56 h-full bg-gradient-to-l from-white to-transparent z-10 pointer-events-none"></div>
+        
+        <motion.div 
+          className="flex gap-8 whitespace-nowrap px-4"
+          animate={{ x: ["0%", "-50%"] }}
+          transition={{ ease: "linear", duration: 45, repeat: Infinity }}
+        >
+          {[...PRODUCTS, ...PRODUCTS].map((product, idx) => (
+            <Link 
+              to={`/product/${product.id}`} 
+              key={`${product.id}-${idx}`}
+              className="group flex flex-col w-56 md:w-72 shrink-0 border border-zinc-200 bg-white rounded-2xl p-4 hover:border-orange-550/30 transition-colors shadow-sm"
+            >
+              <div className="w-full h-40 rounded-xl overflow-hidden mb-4 border border-zinc-150 shadow-sm">
+                <img 
+                  src={product.image} 
+                  alt={product.name} 
+                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700 ease-[0.22,1,0.36,1]" 
+                  referrerPolicy="no-referrer"
+                />
+              </div>
+              <h3 className="text-xs font-bold text-zinc-750 text-center truncate group-hover:text-orange-600 transition-colors font-mono">
+                {product.name}
+              </h3>
+            </Link>
+          ))}
+        </motion.div>
+      </div>
+    </section>
   );
 };
 
+// ----------------------------------------------------------------------
+// INDUSTRIES WE SERVE
+// ----------------------------------------------------------------------
 const Industries = () => {
   const [activeIdx, setActiveIdx] = useState(0);
 
   return (
-    <section id="industries" className="py-32 bg-white text-zinc-900 border-t border-zinc-200 relative">
-      {/* Background glow for Industries */}
-      <div className="absolute top-0 right-0 w-1/2 h-full bg-orange-500/5 blur-[120px] pointer-events-none" />
+    <section id="industries" className="py-32 border-t border-zinc-200 bg-white relative">
+      <div className="absolute top-0 right-0 w-96 h-96 bg-orange-500/[0.01] blur-[150px] pointer-events-none" />
       <div className="max-w-7xl mx-auto px-6 relative z-10">
-        <div className="mb-20">
-          <div className="text-xs tracking-wider text-orange-600 uppercase mb-3 font-semibold">Applications</div>
-          <h2 className="text-3xl md:text-4xl font-bold mb-6">Industries We Serve</h2>
-          <p className="text-zinc-600 text-lg max-w-2xl leading-relaxed">
-            {COMPANY_DETAILS.name} heating elements are trusted across major industries in {COMPANY_DETAILS.serviceArea}.
+        
+        <div className="mb-20 text-center lg:text-left">
+          <div className="text-xs font-mono font-bold tracking-widest text-orange-600 uppercase mb-3">Sectors & Applications</div>
+          <h2 className="text-3xl md:text-5xl font-black text-black uppercase tracking-tight mb-6">Industries We Serve</h2>
+          <p className="text-zinc-655 text-sm md:text-base max-w-2xl leading-relaxed">
+            {COMPANY_DETAILS.name} custom elements supply heavy industries with safe thermal loads across {COMPANY_DETAILS.serviceArea}.
           </p>
         </div>
 
-        <div className="grid lg:grid-cols-2 gap-16 items-start">
-          <div className="flex flex-col gap-3">
+        <div className="grid lg:grid-cols-12 gap-10 items-start">
+          
+          {/* Tabs Column */}
+          <div className="lg:col-span-5 flex flex-col gap-3 w-full">
             {INDUSTRIES.map((industry, idx) => (
               <div 
                 key={industry.id}
                 onClick={() => setActiveIdx(idx)}
-                className={`p-6 cursor-pointer transition-all border-l-2 rounded-r-3xl backdrop-blur-md ${
+                className={`p-5.5 cursor-pointer transition-all border-l-2 rounded-r-2xl backdrop-blur-sm ${
                   activeIdx === idx 
-                    ? 'border-orange-500 bg-white shadow-xl shadow-zinc-200/50' 
-                    : 'border-transparent bg-transparent hover:bg-zinc-50'
+                    ? 'border-orange-600 bg-zinc-50 shadow-md' 
+                    : 'border-transparent bg-transparent hover:bg-zinc-50/50'
                 }`}
               >
-                <div className="flex items-center gap-5">
-                  <span className="text-3xl filter drop-shadow-[0_0_10px_rgba(234,88,12,0.3)]">{industry.icon}</span>
-                  <span className="text-lg tracking-wide uppercase font-bold text-zinc-900">{industry.name}</span>
+                <div className="flex items-center gap-4.5">
+                  <span className="text-2xl filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.05)]">{industry.icon}</span>
+                  <span className="text-xs font-bold uppercase tracking-wider text-zinc-800 font-mono">{industry.name}</span>
                 </div>
+                
                 <AnimatePresence>
                   {activeIdx === idx && (
                     <motion.div 
                       initial={{ opacity: 0, height: 0 }}
                       animate={{ opacity: 1, height: 'auto' }}
                       exit={{ opacity: 0, height: 0 }}
-                      className="mt-5 pl-14 text-sm text-zinc-600 leading-relaxed overflow-hidden"
+                      className="mt-4 pl-11 text-xs text-zinc-600 leading-relaxed overflow-hidden"
                     >
                       {industry.detail}
-                      <div className="mt-6">
-                        <div className="flex justify-between text-xs uppercase tracking-wider text-zinc-500 mb-2 font-medium">
-                          <span>Industry Coverage</span>
-                          <span className="text-orange-500">{[85, 72, 90, 65, 80, 75][idx % 6]}%</span>
+                      <div className="mt-5">
+                        <div className="flex justify-between text-[9px] uppercase tracking-wider text-zinc-500 mb-1.5 font-bold font-mono">
+                          <span>Sector Capacity Coverage</span>
+                          <span className="text-orange-600 font-bold">{[85, 72, 90, 65][idx]}%</span>
                         </div>
                         <div className="h-1 bg-zinc-200 rounded-full overflow-hidden">
                           <motion.div 
                             initial={{ width: 0 }}
-                            animate={{ width: `${[85, 72, 90, 65, 80, 75][idx % 6]}%` }}
-                            transition={{ duration: 1, ease: "easeOut" }}
+                            animate={{ width: `${[85, 72, 90, 65][idx]}%` }}
+                            transition={{ duration: 0.8, ease: "easeOut" }}
                             className="h-full bg-gradient-to-r from-orange-600 to-orange-400"
                           />
                         </div>
@@ -946,119 +1894,122 @@ const Industries = () => {
             ))}
           </div>
 
-          <SpotlightCard className="bg-zinc-50 border border-zinc-200 rounded-3xl shadow-xl p-10 lg:sticky lg:top-32">
-            <h3 className="font-bold text-2xl text-zinc-900 mb-8">Key Applications</h3>
-            <div className="flex flex-col gap-4 relative z-10">
-              <AnimatePresence mode="wait">
-                <motion.div
-                  key={activeIdx}
-                  className="flex flex-col gap-4"
-                >
-                  {INDUSTRIES[activeIdx].applications.map((app: any, idx) => (
-                    <motion.div 
-                      key={idx} 
-                      initial={{ opacity: 0, x: 20 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      exit={{ opacity: 0, x: -20 }}
-                      transition={{ duration: 0.3, delay: idx * 0.08 }}
-                      className="flex items-center gap-5 p-5 bg-white border border-zinc-200 rounded-2xl text-zinc-700 text-sm shadow-sm hover:bg-zinc-100 transition-colors"
-                    >
-                      <span className="text-2xl">{app.icon}</span>
-                      <span className="font-medium tracking-wide">{app.label}</span>
-                    </motion.div>
-                  ))}
-                </motion.div>
-              </AnimatePresence>
-            </div>
-          </SpotlightCard>
+          {/* Details Column */}
+          <div className="lg:col-span-7 w-full">
+            <SpotlightCard className="bg-zinc-50 border border-zinc-200 rounded-3xl p-8 md:p-10 shadow-md relative">
+              <h3 className="font-bold text-sm text-zinc-900 mb-6 uppercase tracking-wider border-b border-zinc-200 pb-3 font-mono">Key Technical Applications</h3>
+              <div className="flex flex-col gap-3 relative z-10">
+                <AnimatePresence mode="wait">
+                  <motion.div
+                    key={activeIdx}
+                    className="flex flex-col gap-3.5"
+                  >
+                    {INDUSTRIES[activeIdx].applications.map((app: any, idx) => (
+                      <motion.div 
+                        key={idx} 
+                        initial={{ opacity: 0, x: 12 }}
+                        animate={{ opacity: 1, x: 0 }}
+                        exit={{ opacity: 0, x: -12 }}
+                        transition={{ duration: 0.25, delay: idx * 0.05 }}
+                        className="flex items-center gap-4.5 p-4.5 bg-white border border-zinc-200 rounded-2xl text-zinc-700 text-xs font-semibold shadow-sm hover:border-zinc-300 transition-colors font-mono"
+                      >
+                        <span className="text-2xl filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.03)]">{app.icon}</span>
+                        <span className="tracking-wide uppercase text-[10px] text-zinc-700">{app.label}</span>
+                      </motion.div>
+                    ))}
+                  </motion.div>
+                </AnimatePresence>
+              </div>
+            </SpotlightCard>
+          </div>
+
         </div>
       </div>
     </section>
   );
 };
 
+// ----------------------------------------------------------------------
+// CORPORATE PROFILE / ABOUT
+// ----------------------------------------------------------------------
 const About = () => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const { scrollYProgress } = useScroll({
-    target: containerRef,
-    offset: ["start end", "end start"]
-  });
-
-  const y = useTransform(scrollYProgress, [0, 1], [50, -50]);
-  const opacity = useTransform(scrollYProgress, [0, 0.2, 0.8, 1], [0, 1, 1, 0]);
-
   return (
-    <section id="about" className="py-32 bg-zinc-50 relative overflow-hidden border-t border-zinc-200" ref={containerRef}>
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-orange-500/5 via-transparent to-transparent opacity-60"></div>
+    <section id="about" className="py-32 bg-zinc-50/30 relative overflow-hidden border-t border-zinc-200">
+      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_top_right,_var(--tw-gradient-stops))] from-orange-500/[0.01] via-transparent to-transparent opacity-60"></div>
       
       <div className="max-w-7xl mx-auto px-6 relative z-10">
-        <motion.div style={{ y, opacity }}>
+        <motion.div
+          initial={{ opacity: 0, y: 20 }}
+          whileInView={{ opacity: 1, y: 0 }}
+          viewport={{ once: true }}
+          transition={{ duration: 0.6 }}
+        >
           
           <div className="text-center max-w-3xl mx-auto mb-20">
-            <div className="text-xs tracking-wider text-orange-600 uppercase mb-3 flex items-center justify-center gap-4 font-semibold">
-              <span className="w-12 h-px bg-orange-500"></span>
+            <div className="text-xs font-mono font-bold tracking-widest text-orange-600 uppercase mb-3 flex items-center justify-center gap-3">
+              <span className="w-8 h-px bg-orange-600"></span>
               Corporate Profile
-              <span className="w-12 h-px bg-orange-500"></span>
+              <span className="w-8 h-px bg-orange-600"></span>
             </div>
-            <h2 className="text-3xl md:text-5xl font-bold text-zinc-900 mb-6 tracking-tight">
-              Pioneering <span className="text-orange-600">Industrial</span> Heating Since 1995
+            <h2 className="text-3xl md:text-5xl font-black text-black uppercase tracking-tight mb-6">
+              Pioneering Industrial Heat Since 1995
             </h2>
-            <p className="text-zinc-600 text-lg md:text-xl leading-relaxed font-light">
-              Founded by Lakhan Sharma, Bharat Trading Corporation has evolved from a specialized heating element provider to a premier manufacturing authority. We combine deep engineering heritage with modern manufacturing technologies to power India's industrial growth.
+            <p className="text-zinc-600 text-sm md:text-base leading-relaxed max-w-2xl mx-auto">
+              Founded by Lakhan Sharma, Bharat Trading Corporation has evolved from a specialized heating element provider to a premier B2B manufacturing authority, supplying robust thermal solutions nationwide.
             </p>
           </div>
 
           <div className="grid lg:grid-cols-12 gap-8">
             
-            {/* Manufacturing & Certifications Card */}
-            <div className="lg:col-span-7 bg-white p-10 md:p-14 rounded-[2.5rem] border border-zinc-200 shadow-sm relative overflow-hidden group hover:shadow-lg transition-all duration-500">
+            {/* QA Certification Bento Block */}
+            <div className="lg:col-span-7 bg-zinc-50 p-8 md:p-12 rounded-[2.2rem] border border-zinc-200 shadow-md relative overflow-hidden group hover:border-zinc-350 transition-all duration-500">
                <div className="relative z-10">
-                 <ShieldCheck className="w-12 h-12 text-orange-600 mb-6" />
-                 <h3 className="text-2xl md:text-3xl font-bold text-zinc-900 mb-6">Certified Manufacturing Authority</h3>
-                 <p className="text-zinc-600 text-lg mb-8 leading-relaxed">
-                   We operate as an officially recognized MSME-registered manufacturing facility. Every heating element we produce undergoes rigorous testing protocols—including dielectric strength, high-voltage insulation, and leakage current testing—before dispatch. Our strict adherence to the "Make in India" initiative guarantees you receive world-class, heavy-duty industrial quality with localized, rapid support.
+                 <ShieldCheck className="w-12 h-12 text-orange-600 mb-6 filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.05)]" />
+                 <h3 className="text-lg md:text-xl font-bold text-zinc-900 uppercase tracking-wide mb-4 font-mono">Certified MSME Facility</h3>
+                 <p className="text-zinc-650 text-xs sm:text-sm mb-8 leading-relaxed font-mono">
+                   BTC is an officially registered MSME manufacturing authority. Every single heating element we produce undergoes diagnostic electrical tests—including high-voltage dielectric strength, insulation parameters, and hot state leakage current—before shipment. Under our commitment to "Make in India", we construct robust systems built for industrial scales.
                  </p>
                  
-                 <div className="flex flex-wrap gap-4">
-                   <div className="flex items-center gap-3 bg-zinc-50 border border-zinc-200 px-5 py-3 rounded-2xl text-sm font-bold text-zinc-900">
-                      <CheckCircle2 className="w-5 h-5 text-orange-600" /> MSME Registered
+                 <div className="flex flex-wrap gap-3">
+                   <div className="flex items-center gap-2.5 bg-white border border-zinc-200 px-4 py-2.5 rounded-xl text-[9px] font-bold uppercase tracking-wider text-zinc-700 shadow-sm font-mono">
+                      <CheckCircle2 className="w-4 h-4 text-orange-605" /> MSME Registered
                    </div>
-                   <div className="flex items-center gap-3 bg-zinc-50 border border-zinc-200 px-5 py-3 rounded-2xl text-sm font-bold text-zinc-900">
-                      <Factory className="w-5 h-5 text-orange-600" /> Make in India
+                   <div className="flex items-center gap-2.5 bg-white border border-zinc-200 px-4 py-2.5 rounded-xl text-[9px] font-bold uppercase tracking-wider text-zinc-700 shadow-sm font-mono">
+                      <Factory className="w-4 h-4 text-orange-605" /> Make in India
                    </div>
-                   <div className="flex items-center gap-3 bg-zinc-50 border border-zinc-200 px-5 py-3 rounded-2xl text-sm font-bold text-zinc-900">
-                      <Zap className="w-5 h-5 text-orange-600" /> High-Voltage Tested
+                   <div className="flex items-center gap-2.5 bg-white border border-zinc-200 px-4 py-2.5 rounded-xl text-[9px] font-bold uppercase tracking-wider text-zinc-700 shadow-sm font-mono">
+                      <Zap className="w-4 h-4 text-orange-605" /> Dielectric Checked
                    </div>
                  </div>
                </div>
             </div>
 
-            {/* Scale & Reach Card */}
-            <div className="lg:col-span-5 bg-zinc-900 p-10 md:p-14 rounded-[2.5rem] relative overflow-hidden shadow-xl text-white flex flex-col justify-between group">
-               <div className="absolute top-0 right-0 w-96 h-96 bg-orange-600/20 blur-[100px] rounded-full pointer-events-none group-hover:bg-orange-600/30 transition-colors duration-700"></div>
+            {/* Reach Bento Block */}
+            <div className="lg:col-span-5 bg-zinc-50 p-8 md:p-12 rounded-[2.2rem] border border-zinc-200 relative overflow-hidden shadow-md flex flex-col justify-between group">
+               <div className="absolute top-0 right-0 w-80 h-80 bg-orange-600/[0.01] blur-[80px] rounded-full pointer-events-none transition-colors duration-700"></div>
                
                <div className="relative z-10">
-                  <h3 className="text-2xl font-bold mb-10 flex items-center gap-3">
+                  <h3 className="text-[10px] font-bold uppercase tracking-widest text-zinc-500 mb-8 border-b border-zinc-200 pb-3 font-mono">
                     Industrial Scale & Reach
                   </h3>
                   
-                  <div className="space-y-10">
-                    <div className="border-l-4 border-orange-500 pl-6">
-                      <div className="text-5xl lg:text-6xl font-black text-white mb-2 tracking-tight">1000+</div>
-                      <div className="text-sm uppercase tracking-widest font-semibold text-zinc-400">B2B Clients Served</div>
+                  <div className="space-y-8">
+                    <div className="border-l-2 border-orange-500 pl-4.5">
+                      <div className="text-4xl md:text-5xl font-black text-black tracking-tight">1000+</div>
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-zinc-500 mt-1 font-mono">B2B Clients Served</div>
                     </div>
-                    <div className="border-l-4 border-orange-500 pl-6">
-                      <div className="text-5xl lg:text-6xl font-black text-white mb-2 tracking-tight">30+</div>
-                      <div className="text-sm uppercase tracking-widest font-semibold text-zinc-400">Years of Engineering</div>
+                    <div className="border-l-2 border-orange-500 pl-4.5">
+                      <div className="text-4xl md:text-5xl font-black text-black tracking-tight">30+</div>
+                      <div className="text-[10px] uppercase tracking-wider font-bold text-zinc-500 mt-1 font-mono">Years Engineering Heritage</div>
                     </div>
                   </div>
                </div>
 
-               <div className="pt-12 relative z-10">
+               <div className="pt-10 relative z-10">
                   <Magnetic>
-                    <a href="#contact" className="inline-flex items-center justify-center w-full sm:w-auto gap-3 bg-white text-zinc-900 px-8 py-4 rounded-2xl font-bold hover:bg-orange-600 hover:text-white transition-colors group/btn shadow-lg">
-                      Partner With Us
-                      <ArrowRight className="w-5 h-5 group-hover/btn:translate-x-1 transition-transform" />
+                    <a href="#contact" className="inline-flex items-center justify-center w-full sm:w-auto gap-3.5 bg-orange-600 hover:bg-orange-500 text-white px-6 py-3.5 rounded-xl text-xs font-bold uppercase tracking-widest shadow-lg shadow-orange-600/10 group/btn cursor-pointer">
+                      Request Consultation
+                      <ChevronRight className="w-4 h-4 group-hover/btn:translate-x-1 transition-transform" />
                     </a>
                   </Magnetic>
                </div>
@@ -1071,143 +2022,152 @@ const About = () => {
   );
 };
 
+// ----------------------------------------------------------------------
+// WHY CHOOSE US
+// ----------------------------------------------------------------------
 const WhyUs = () => {
   return (
-    <section id="why-us" className="py-32 bg-zinc-50 text-zinc-900 border-t border-zinc-200 relative">
-      <div className="absolute top-0 left-0 w-1/3 h-full bg-orange-500/5 blur-[100px] pointer-events-none" />
+    <section id="why-us" className="py-32 bg-white text-zinc-900 border-t border-zinc-200 relative">
+      <div className="absolute top-0 left-0 w-80 h-full bg-orange-500/[0.01] blur-[120px] pointer-events-none" />
       <div className="max-w-7xl mx-auto px-6 relative z-10">
-        <div className="mb-20">
-          <div className="text-xs tracking-wider text-orange-600 uppercase mb-3 font-semibold">Why Choose Us</div>
-          <h2 className="text-3xl md:text-4xl font-bold mb-6">The Bharat Advantage</h2>
+        
+        <div className="text-center mb-20">
+          <div className="text-xs font-mono font-bold tracking-widest text-orange-600 uppercase mb-3">Service Advantages</div>
+          <h2 className="text-3xl md:text-5xl font-black uppercase text-black tracking-tight">The Bharat Advantage</h2>
         </div>
 
         <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
           {WHY_CHOOSE_US.map((item, idx) => (
-            <SpotlightCard key={idx} className="bg-white backdrop-blur-xl border border-zinc-200 p-10 group hover:border-orange-500 transition-all duration-500 rounded-3xl shadow-xl overflow-hidden">
+            <SpotlightCard key={idx} className="bg-zinc-50 hover:bg-zinc-100/50 border border-zinc-200 hover:border-orange-500/20 p-9 group rounded-3xl shadow-md overflow-hidden">
               <motion.div 
-                initial={{ opacity: 0, y: 20 }}
+                initial={{ opacity: 0, y: 15 }}
                 whileInView={{ opacity: 1, y: 0 }}
                 viewport={{ once: true }}
-                transition={{ delay: idx * 0.1 }}
+                transition={{ delay: idx * 0.08 }}
                 className="relative z-10 h-full flex flex-col"
               >
-                <motion.div 
-                  animate={{ y: [0, -8, 0] }}
-                  transition={{ duration: 4, repeat: Infinity, ease: "easeInOut", delay: idx * 0.5 }}
-                  className="font-display text-[100px] leading-[0.8] text-zinc-900/5 absolute bottom-0 right-0 transition-all duration-500 group-hover:scale-110 group-hover:text-orange-500/10 group-hover:-rotate-6 origin-bottom-right pointer-events-none"
-                >
+                <div className="font-mono text-[90px] leading-[0.8] font-black text-zinc-300/15 absolute bottom-0 right-0 transition-all duration-700 group-hover:scale-105 group-hover:text-orange-500/5 group-hover:-rotate-3 origin-bottom-right pointer-events-none">
                   {item.num}
-                </motion.div>
-                <motion.div 
-                  whileHover={{ scale: 1.1, rotate: 5 }}
-                  className="text-4xl mb-8 relative z-10 inline-block origin-left filter drop-shadow-[0_0_10px_rgba(234,88,12,0.3)]"
-                >
+                </div>
+                <div className="text-3xl mb-6 inline-block origin-left filter drop-shadow-[0_2px_4px_rgba(0,0,0,0.05)]">
                   {item.icon}
-                </motion.div>
-                <h3 className="text-lg font-semibold text-zinc-900 mb-4 relative z-10">{item.title}</h3>
-                <p className="text-sm text-zinc-600 leading-relaxed relative z-10">{item.desc}</p>
+                </div>
+                <h3 className="text-sm font-bold uppercase tracking-wider text-zinc-900 mb-3.5 relative z-10 font-mono">{item.title}</h3>
+                <p className="text-xs text-zinc-650 leading-relaxed relative z-10">{item.desc}</p>
               </motion.div>
             </SpotlightCard>
           ))}
         </div>
-        <div className="mt-20 pt-16 border-t border-zinc-200">
+
+        {/* Quality Certifications row */}
+        <div className="mt-24 pt-16 border-t border-zinc-200">
           <div className="text-center mb-10">
-            <h3 className="text-2xl font-bold text-zinc-900">Certifications & Compliance</h3>
-            <p className="text-zinc-600 mt-2">Proudly manufactured in India to the highest industrial standards.</p>
+            <h3 className="text-lg font-bold uppercase tracking-wider text-zinc-900 font-mono">National MSME Accreditation</h3>
+            <p className="text-zinc-550 text-xs mt-1">Proudly engineered locally in compliance with strict B2B standard protocols.</p>
           </div>
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-12 sm:gap-24">
+          
+          <div className="flex flex-col sm:flex-row items-center justify-center gap-10">
             <motion.div 
-              whileHover={{ scale: 1.05 }}
-              className="flex flex-col items-center justify-center gap-4 bg-white p-8 rounded-3xl shadow-lg border border-zinc-200 w-full sm:w-auto"
+              whileHover={{ scale: 1.02 }}
+              className="flex items-center gap-5 bg-zinc-50 p-6 rounded-2xl border border-zinc-200 w-full sm:w-auto shadow-sm"
             >
-              <img src="/make-in-india.png" alt="Make in India" className="h-24 object-contain" />
-              <span className="font-semibold text-zinc-900 text-lg uppercase tracking-wider">Make in India</span>
+              <div className="w-14 h-14 bg-white border border-zinc-200 rounded-xl flex items-center justify-center font-bold text-orange-600 text-sm tracking-tighter shadow-sm">
+                🇮🇳
+              </div>
+              <div>
+                <span className="font-bold text-zinc-900 text-sm uppercase tracking-wider block font-mono">Make in India</span>
+                <span className="text-[9px] text-zinc-500 uppercase tracking-widest block mt-0.5 font-mono">Local B2B support</span>
+              </div>
             </motion.div>
             
             <motion.a 
               href="/msme-certificate.pdf"
               target="_blank"
               rel="noopener noreferrer"
-              whileHover={{ scale: 1.05 }}
-              className="flex flex-col items-center justify-center gap-4 bg-white p-8 rounded-3xl shadow-lg border border-zinc-200 w-full sm:w-auto hover:border-orange-500 hover:shadow-orange-500/20 transition-all cursor-pointer group"
-              title="Click to view/download MSME Certificate"
+              whileHover={{ scale: 1.02 }}
+              className="flex items-center gap-5 bg-zinc-50 p-6 rounded-2xl border border-zinc-200 w-full sm:w-auto hover:border-orange-500/30 transition-all cursor-pointer group shadow-sm"
             >
-              <div className="w-24 h-24 bg-orange-50 rounded-full flex items-center justify-center border-2 border-orange-200 group-hover:bg-orange-100 transition-colors">
-                <span className="text-3xl font-black text-orange-600">MSME</span>
+              <div className="w-14 h-14 bg-white border border-zinc-200 rounded-xl flex items-center justify-center font-black text-orange-600 text-xs shadow-sm">
+                MSME
               </div>
-              <div className="text-center">
-                <span className="font-semibold text-zinc-900 text-lg uppercase tracking-wider block">MSME Registered</span>
-                <span className="text-sm text-zinc-500 block mb-2">Govt. of India Enterprise</span>
-                <span className="text-xs font-bold text-orange-600 uppercase tracking-widest opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-1">
-                  View Certificate →
-                </span>
+              <div>
+                <span className="font-bold text-zinc-900 text-sm uppercase tracking-wider block group-hover:text-orange-600 transition-colors font-mono">Govt. Registered MSME</span>
+                <span className="text-[9px] text-zinc-550 uppercase tracking-widest block mt-0.5 group-hover:text-zinc-800 transition-colors font-mono">Click to view certificate →</span>
               </div>
             </motion.a>
           </div>
         </div>
+
       </div>
     </section>
   );
 };
 
+// ----------------------------------------------------------------------
+// HOW THE ORDER PROCESS WORKS
+// ----------------------------------------------------------------------
 const Process = () => {
   return (
-    <section id="process" className="py-32 bg-white text-zinc-900 overflow-hidden border-t border-zinc-200 relative">
-      <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,_var(--tw-gradient-stops))] from-orange-500/10 via-transparent to-transparent opacity-50"></div>
+    <section id="process" className="py-32 bg-zinc-50/40 text-zinc-900 overflow-hidden border-t border-zinc-200">
       <div className="max-w-7xl mx-auto px-6 relative z-10">
+        
         <div className="mb-24 text-center">
-          <div className="text-xs tracking-wider text-orange-600 uppercase mb-3 font-semibold">How It Works</div>
-          <h2 className="text-3xl md:text-4xl font-bold mb-6">Our Order Process</h2>
-          <p className="text-zinc-600 text-lg max-w-2xl mx-auto leading-relaxed">
-            Getting the right heating element for your application is simple with {COMPANY_DETAILS.name}.
+          <div className="text-xs font-mono font-bold tracking-widest text-orange-600 uppercase mb-3">Milestones</div>
+          <h2 className="text-3xl md:text-5xl font-black uppercase text-black tracking-tight mb-6">Our Manufacturing Process</h2>
+          <p className="text-zinc-650 text-sm md:text-base max-w-lg mx-auto leading-relaxed">
+            Securing customized heating elements is streamlined into strict diagnostic steps.
           </p>
         </div>
 
         <div className="relative">
-          {/* Connecting Line */}
           <motion.div 
             initial={{ scaleX: 0 }}
             whileInView={{ scaleX: 1 }}
             viewport={{ once: true }}
-            transition={{ duration: 1.5, ease: "easeInOut", delay: 0.2 }}
-            className="hidden lg:block absolute top-[38px] left-[10%] right-[10%] h-[1px] bg-gradient-to-r from-orange-600/50 via-orange-400/50 to-orange-600/50 origin-left"
-          ></motion.div>
+            transition={{ duration: 1.2, ease: "easeInOut", delay: 0.1 }}
+            className="hidden lg:block absolute top-[36px] left-[8%] right-[8%] h-[2px] bg-gradient-to-r from-orange-600/15 via-orange-500/50 to-orange-600/15 origin-left"
+          />
           
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-12 lg:gap-0">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-10 lg:gap-0">
             {PROCESS_STEPS.map((step, idx) => (
               <motion.div 
                 key={idx}
-                initial={{ opacity: 0, y: 20 }}
+                initial={{ opacity: 0, y: 15 }}
                 whileInView={{ opacity: 1, y: 0 }}
                 viewport={{ once: true }}
-                transition={{ delay: idx * 0.1 }}
+                transition={{ delay: idx * 0.08 }}
                 className="flex flex-col items-center text-center px-4 group"
               >
-                <div className="w-20 h-20 mb-6 mx-auto relative">
+                <div className="w-18 h-18 mb-5 mx-auto relative">
                   <motion.div
                     initial={{ scale: 0.8, opacity: 0 }}
-                    whileInView={{ scale: 1.5, opacity: 0 }}
+                    whileInView={{ scale: 1.4, opacity: 0 }}
                     viewport={{ once: true }}
-                    transition={{ duration: 1, delay: idx * 0.1 + 0.5 }}
-                    className="absolute inset-0 bg-orange-500 rounded-full"
+                    transition={{ duration: 1.0, delay: idx * 0.08 + 0.4 }}
+                    className="absolute inset-0 bg-orange-600/20 rounded-full"
                   />
-                  <div className="absolute inset-0 bg-zinc-50 border border-zinc-200 rounded-full flex items-center justify-center text-3xl text-zinc-700 z-10 transition-transform group-hover:scale-110 group-hover:bg-orange-500 group-hover:text-white group-hover:border-transparent shadow-xl">
+                  <div className="absolute inset-0 bg-white border border-zinc-200 rounded-full flex items-center justify-center text-2xl text-zinc-700 z-10 transition-transform group-hover:scale-105 group-hover:bg-orange-600 group-hover:text-white group-hover:border-transparent shadow-md">
                     {step.icon}
                   </div>
                 </div>
-                <div className="text-xs font-semibold tracking-wider text-orange-500 mb-3">{step.num}</div>
-                <h3 className="text-base font-semibold mb-3 text-zinc-900">{step.title}</h3>
-                <p className="text-sm text-zinc-600 leading-relaxed">{step.desc}</p>
+                
+                <div className="text-[10px] font-mono font-bold tracking-widest text-orange-600 mb-2.5">{step.num}</div>
+                <h3 className="text-xs font-bold uppercase tracking-wider mb-2 text-zinc-900 font-mono">{step.title}</h3>
+                <p className="text-[11px] text-zinc-550 leading-relaxed font-mono">{step.desc}</p>
               </motion.div>
             ))}
           </div>
         </div>
+
       </div>
     </section>
   );
 };
 
-const CopyableInfo = ({ item, variants }: { item: any, variants: any, key?: React.Key }) => {
+// ----------------------------------------------------------------------
+// ENQUIRY DOCKET / CONTACT FORM
+// ----------------------------------------------------------------------
+const CopyableInfo = ({ item, variants }: { item: any, variants: any }) => {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -1219,26 +2179,28 @@ const CopyableInfo = ({ item, variants }: { item: any, variants: any, key?: Reac
   return (
     <motion.div 
       variants={variants}
-      className="flex gap-5 items-start p-6 bg-white border border-zinc-200 hover:border-orange-500 transition-all duration-300 group rounded-2xl relative cursor-pointer shadow-lg hover:bg-zinc-50"
+      className="flex gap-4 items-start p-5 bg-zinc-50 border border-zinc-200 hover:border-orange-500/30 transition-all duration-300 group rounded-2xl relative cursor-pointer shadow-md"
       onClick={handleCopy}
     >
-      <div className="w-14 h-14 bg-zinc-50 border border-zinc-200 group-hover:border-orange-500 transition-colors rounded-full flex items-center justify-center text-xl shrink-0">
+      <div className="w-12 h-12 bg-white border border-zinc-200 group-hover:border-orange-500/30 transition-colors rounded-xl flex items-center justify-center text-xl shrink-0">
         {item.icon}
       </div>
-      <div className="flex-grow pr-8 pt-1">
-        <div className="text-xs font-medium tracking-wider text-orange-600 uppercase mb-2">{item.label}</div>
-        <div className="text-sm font-medium text-zinc-900">{item.value}</div>
+      <div className="flex-grow pr-8 pt-0.5">
+        <div className="text-[10px] font-bold tracking-wider text-orange-600 uppercase mb-1.5 font-mono">{item.label}</div>
+        <div className="text-xs font-semibold text-zinc-800 font-mono">{item.value}</div>
       </div>
-      <div className="absolute right-6 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity">
-        {copied ? <CheckCircle2 className="w-5 h-5 text-emerald-500" /> : <Copy className="w-5 h-5 text-zinc-500 hover:text-zinc-900 transition-colors" />}
+      
+      <div className="absolute right-5 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 transition-opacity">
+        {copied ? <CheckCircle2 className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4 text-zinc-400" />}
       </div>
+      
       <AnimatePresence>
         {copied && (
           <motion.div 
-            initial={{ opacity: 0, y: 10 }}
+            initial={{ opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
-            className="absolute -top-8 right-4 bg-emerald-500 text-white font-semibold text-xs px-3 py-1.5 rounded-full shadow-lg"
+            className="absolute -top-7 right-4 bg-emerald-600 text-white font-bold text-[10px] px-2.5 py-1.5 rounded-full shadow-md font-mono"
           >
             Copied!
           </motion.div>
@@ -1253,15 +2215,15 @@ const FloatingInput = ({ label, type = "text", required = false, error, value, o
   const hasValue = value !== undefined ? value.length > 0 : false;
 
   return (
-    <div className="relative flex flex-col gap-2 group mt-4">
+    <div className="relative flex flex-col gap-2 group mt-4 w-full">
       <motion.label 
         initial={false}
         animate={{ 
-          y: isFocused || hasValue ? -24 : 14,
+          y: isFocused || hasValue ? -22 : 12,
           scale: isFocused || hasValue ? 0.85 : 1,
           color: error ? '#ef4444' : isFocused ? '#ea580c' : '#71717a'
         }}
-        className="absolute left-5 tracking-wider uppercase font-medium text-xs origin-left pointer-events-none z-10 transition-colors"
+        className="absolute left-5 tracking-widest uppercase font-bold text-[10px] origin-left pointer-events-none z-10 transition-colors font-mono"
       >
         {label} {required && '*'}
       </motion.label>
@@ -1272,10 +2234,12 @@ const FloatingInput = ({ label, type = "text", required = false, error, value, o
         onChange={onChange}
         onFocus={() => setIsFocused(true)}
         onBlur={() => setIsFocused(false)}
-        className={`bg-zinc-50 border ${error ? 'border-red-500 focus:border-red-500 focus:ring-red-500/20' : 'border-zinc-200 focus:border-orange-500 focus:ring-orange-500/20'} text-zinc-900 p-4 px-5 rounded-2xl font-sans text-sm focus:outline-none focus:ring-2 transition-all hover:border-zinc-300 relative z-0`} 
+        className={`bg-white border ${
+          error ? 'border-red-500 focus:ring-red-500/5' : 'border-zinc-200 focus:border-orange-500 focus:ring-orange-500/5'
+        } text-zinc-800 p-3.5 px-5 rounded-xl font-mono text-xs focus:outline-none focus:ring-4 transition-all hover:border-zinc-350 relative z-0`} 
         {...props}
       />
-      {error && <span className="text-red-500 text-xs font-medium absolute -bottom-5 left-2">{error}</span>}
+      {error && <span className="text-red-500 text-[10px] font-bold absolute -bottom-5 left-2">{error}</span>}
     </div>
   );
 };
@@ -1296,9 +2260,9 @@ const Contact = () => {
   const validateForm = () => {
     const newErrors: Record<string, string> = {};
     if (!formData.name.trim()) newErrors.name = "Name is required";
-    if (!formData.phone.trim()) newErrors.phone = "Phone number is required";
+    if (!formData.phone.trim()) newErrors.phone = "Phone is required";
     if (formData.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email)) {
-      newErrors.email = "Please enter a valid email address";
+      newErrors.email = "Enter a valid email";
     }
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
@@ -1309,92 +2273,97 @@ const Contact = () => {
     if (!validateForm()) return;
 
     setIsSubmitting(true);
-    // Simulate API call
     setTimeout(() => {
       setIsSubmitting(false);
       setIsSubmitted(true);
       setFormData({ name: '', company: '', phone: '', email: '', product: '', message: '' });
       setTimeout(() => setIsSubmitted(false), 5000);
-    }, 1500);
+    }, 1200);
   };
 
   const containerVariants = {
     hidden: { opacity: 0 },
     visible: {
       opacity: 1,
-      transition: { staggerChildren: 0.1 }
+      transition: { staggerChildren: 0.08 }
     }
   };
 
   const itemVariants = {
-    hidden: { opacity: 0, y: 20 },
-    visible: { opacity: 1, y: 0, transition: { duration: 0.6, ease: "easeOut" } }
+    hidden: { opacity: 0, y: 15 },
+    visible: { opacity: 1, y: 0, transition: { duration: 0.5, ease: "easeOut" } }
   };
 
   return (
-    <section id="contact" className="py-32 bg-zinc-50 text-zinc-900 overflow-hidden border-t border-zinc-200 relative">
-      <div className="absolute bottom-0 left-0 w-[800px] h-[800px] bg-[radial-gradient(circle_at_center,_var(--tw-gradient-stops))] from-orange-600/10 via-transparent to-transparent opacity-50 blur-3xl pointer-events-none -translate-x-1/2 translate-y-1/2"></div>
+    <section id="contact" className="py-32 bg-white text-zinc-900 overflow-hidden border-t border-zinc-200 relative">
+      <div className="absolute bottom-0 left-0 w-96 h-96 bg-orange-500/[0.005] blur-[150px] pointer-events-none" />
       <div className="max-w-7xl mx-auto px-6 relative z-10">
+        
         <motion.div 
-          initial={{ opacity: 0, y: 30 }}
+          initial={{ opacity: 0, y: 20 }}
           whileInView={{ opacity: 1, y: 0 }}
           viewport={{ once: true }}
-          transition={{ duration: 0.8 }}
-          className="mb-20"
+          transition={{ duration: 0.6 }}
+          className="mb-20 text-center lg:text-left"
         >
-          <div className="text-xs tracking-wider text-orange-600 uppercase mb-3 font-semibold">Get In Touch</div>
-          <h2 className="text-3xl md:text-4xl font-bold mb-6">Request a Quote</h2>
-          <p className="text-zinc-600 text-lg max-w-2xl leading-relaxed">
-            Tell us your application and specifications. We'll get back to you within 24 hours with a detailed proposal.
+          <div className="text-xs font-mono font-bold tracking-widest text-orange-655 uppercase mb-3">Enquiry Docket</div>
+          <h2 className="text-3xl md:text-5xl font-black uppercase text-black tracking-tight mb-6">Request A Proposal</h2>
+          <p className="text-zinc-600 text-sm md:text-base max-w-2xl leading-relaxed">
+            Provide your dimensional constraints and electrical metrics. Our engineers will submit a customized proposal within 24 hours.
           </p>
         </motion.div>
 
-        <div className="grid lg:grid-cols-2 gap-16">
+        <div className="grid lg:grid-cols-12 gap-12">
+          
+          {/* Left panel: Info */}
           <motion.div 
             variants={containerVariants}
             initial="hidden"
             whileInView="visible"
             viewport={{ once: true }}
-            className="flex flex-col gap-6"
+            className="lg:col-span-5 flex flex-col gap-4.5"
           >
             {[
-              { icon: "👤", label: "Contact Person", value: COMPANY_DETAILS.person },
-              { icon: "🏢", label: "Business Name", value: COMPANY_DETAILS.name },
-              { icon: "📍", label: "Location", value: COMPANY_DETAILS.address },
-              { icon: "📞", label: "Phone Number", value: COMPANY_DETAILS.phone },
-              { icon: "✉️", label: "Email Address", value: COMPANY_DETAILS.email },
-              { icon: "📦", label: "Products", value: "Tubular · Band · Cartridge · Coil/Wire Heaters" },
-              { icon: "🌐", label: "Service Area", value: COMPANY_DETAILS.serviceArea }
+              { icon: "👤", label: "Consultation Officer", value: COMPANY_DETAILS.person },
+              { icon: "🏢", label: "Corporate Entity", value: COMPANY_DETAILS.name },
+              { icon: "📍", label: "Registered Plant Address", value: COMPANY_DETAILS.address },
+              { icon: "📞", label: "Direct Phone Line", value: COMPANY_DETAILS.phone },
+              { icon: "✉️", label: "Email Server Link", value: COMPANY_DETAILS.email },
+              { icon: "📦", label: "Component Specialties", value: "Tubular · Band · Cartridge · Coil Heating Elements" },
+              { icon: "🌐", label: "Active Service Reach", value: COMPANY_DETAILS.serviceArea }
             ].map((item, idx) => (
               <CopyableInfo key={idx} item={item} variants={itemVariants} />
             ))}
           </motion.div>
 
+          {/* Right panel: Form */}
           <motion.div
-            initial={{ opacity: 0, x: 30 }}
+            initial={{ opacity: 0, x: 20 }}
             whileInView={{ opacity: 1, x: 0 }}
             viewport={{ once: true }}
-            transition={{ duration: 0.8, delay: 0.2 }}
+            transition={{ duration: 0.6, delay: 0.1 }}
+            className="lg:col-span-7"
           >
-            <form className="flex flex-col gap-5 bg-white p-10 rounded-3xl border border-zinc-200 shadow-xl relative" onSubmit={handleSubmit} noValidate>
-              <div className="absolute inset-0 bg-gradient-to-br from-white to-zinc-50/50 rounded-3xl pointer-events-none"></div>
-              <div className="relative z-10 grid md:grid-cols-2 gap-5">
+            <form className="flex flex-col gap-4 bg-zinc-50 p-8 md:p-10 rounded-[2.2rem] border border-zinc-200 shadow-lg relative" onSubmit={handleSubmit} noValidate>
+              
+              <div className="grid md:grid-cols-2 gap-4">
                 <FloatingInput 
-                  label="Your Name" 
+                  label="Contact Name" 
                   required 
                   value={formData.name}
                   onChange={(e: any) => setFormData({...formData, name: e.target.value})}
                   error={errors.name}
                 />
                 <FloatingInput 
-                  label="Company" 
+                  label="Company Name" 
                   value={formData.company}
                   onChange={(e: any) => setFormData({...formData, company: e.target.value})}
                 />
               </div>
-              <div className="grid md:grid-cols-2 gap-5">
+
+              <div className="grid md:grid-cols-2 gap-4">
                 <FloatingInput 
-                  label="Phone Number" 
+                  label="Phone Connection" 
                   type="tel" 
                   required 
                   value={formData.phone}
@@ -1402,41 +2371,43 @@ const Contact = () => {
                   error={errors.phone}
                 />
                 <FloatingInput 
-                  label="Email Address" 
+                  label="Email Connection" 
                   type="email" 
                   value={formData.email}
                   onChange={(e: any) => setFormData({...formData, email: e.target.value})}
                   error={errors.email}
                 />
               </div>
-              <div className="relative z-10 flex flex-col gap-2 group mt-4">
-                <label className="text-xs font-medium tracking-wider text-zinc-500 uppercase group-focus-within:text-orange-500 transition-colors ml-1">Product Required</label>
+
+              <div className="relative flex flex-col gap-2 group mt-4 w-full">
+                <label className="text-[10px] font-bold tracking-widest text-zinc-500 uppercase ml-1.5 font-mono">Required Category</label>
                 <div className="relative">
                   <select 
                     value={formData.product}
                     onChange={(e) => setFormData({...formData, product: e.target.value})}
-                    className="w-full bg-zinc-50 border border-zinc-200 text-zinc-900 p-4 px-5 rounded-2xl font-sans text-sm focus:outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 transition-all appearance-none hover:border-zinc-300 cursor-pointer"
+                    className="w-full bg-white border border-zinc-200 text-zinc-700 p-3.5 px-5 rounded-xl font-mono text-xs focus:outline-none focus:border-orange-500 focus:ring-4 focus:ring-orange-500/5 transition-all appearance-none hover:border-zinc-350 cursor-pointer shadow-sm"
                   >
-                    <option value="" className="bg-white">Select Product Type</option>
-                    <option value="Tubular Heaters" className="bg-white">Tubular Heaters</option>
-                    <option value="Band Heaters" className="bg-white">Band Heaters</option>
-                    <option value="Cartridge Heaters" className="bg-white">Cartridge Heaters</option>
-                    <option value="Coil / Wire Elements" className="bg-white">Coil / Wire Elements</option>
-                    <option value="Multiple Products" className="bg-white">Multiple Products</option>
+                    <option value="" className="bg-white text-zinc-700">Select Element Type</option>
+                    <option value="Tubular Heaters" className="bg-white text-zinc-700">Tubular Heaters</option>
+                    <option value="Band Heaters" className="bg-white text-zinc-700">Band Heaters</option>
+                    <option value="Cartridge Heaters" className="bg-white text-zinc-700">Cartridge Heaters</option>
+                    <option value="Coil / Wire Elements" className="bg-white text-zinc-700">Coil / Wire Elements</option>
+                    <option value="Multiple Products" className="bg-white text-zinc-700">Multiple Products</option>
                   </select>
-                  <div className="absolute right-5 top-1/2 -translate-y-1/2 pointer-events-none text-zinc-500 group-focus-within:text-orange-500 transition-colors">
+                  <div className="absolute right-5 top-1/2 -translate-y-1/2 pointer-events-none text-zinc-400">
                     <ChevronDown className="w-4 h-4" />
                   </div>
                 </div>
               </div>
-              <div className="relative z-10 flex flex-col gap-2 group mt-4">
-                <label className="text-xs font-medium tracking-wider text-zinc-500 uppercase group-focus-within:text-orange-500 transition-colors ml-1">Message / Specifications</label>
+
+              <div className="relative flex flex-col gap-2 group mt-4 w-full">
+                <label className="text-[10px] font-bold tracking-widest text-zinc-500 uppercase ml-1.5 font-mono">Message / Dimensions / Watts</label>
                 <textarea 
                   rows={4} 
                   value={formData.message}
                   onChange={(e) => setFormData({...formData, message: e.target.value})}
-                  placeholder="Describe your requirement: dimensions, voltage, wattage, operating temperature, quantity, etc." 
-                  className="bg-zinc-50 border border-zinc-200 text-zinc-900 p-5 rounded-2xl font-sans text-sm focus:outline-none focus:border-orange-500 focus:ring-2 focus:ring-orange-500/20 transition-all resize-y hover:border-zinc-300 placeholder-zinc-400"
+                  placeholder="Specify: Diameter, Sheath alloy, Voltage, Wattage, Shell length, and Quantity..." 
+                  className="bg-white border border-zinc-200 text-zinc-800 p-4.5 rounded-xl font-mono text-xs focus:outline-none focus:border-orange-500 focus:ring-4 focus:ring-orange-500/5 transition-all resize-none hover:border-zinc-350 placeholder-zinc-400"
                 ></textarea>
               </div>
               
@@ -1445,44 +2416,51 @@ const Contact = () => {
                   <motion.div 
                     initial={{ opacity: 0, scale: 0.95 }}
                     animate={{ opacity: 1, scale: 1 }}
-                    className="bg-emerald-500/10 border border-emerald-500/30 text-emerald-600 p-4 rounded-2xl flex items-center justify-center gap-3 font-bold text-sm uppercase tracking-widest"
+                    className="bg-emerald-50 border border-emerald-250 text-emerald-700 p-4 rounded-xl flex items-center justify-center gap-2.5 font-bold text-xs uppercase tracking-widest font-mono shadow-sm"
                   >
-                    <CheckCircle2 className="w-5 h-5" />
-                    Thank you! We'll contact you within 24 hours.
+                    <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                    Docket submitted. Review in progress.
                   </motion.div>
                 ) : (
                   <button 
                     type="submit" 
                     disabled={isSubmitting}
-                    className="w-full bg-zinc-900 hover:bg-orange-600 disabled:bg-zinc-300 text-white py-5 px-10 rounded-2xl font-semibold text-sm uppercase tracking-wide transition-all flex items-center justify-center gap-3 shadow-lg"
+                    className="w-full bg-orange-600 hover:bg-orange-500 disabled:bg-zinc-200 text-white py-4.5 px-8 rounded-xl font-bold text-xs uppercase tracking-widest transition-all flex items-center justify-center gap-3 shadow-lg shadow-orange-600/10 cursor-pointer"
                   >
                     {isSubmitting ? (
                       <motion.div
                         animate={{ rotate: 360 }}
                         transition={{ repeat: Infinity, duration: 1, ease: "linear" }}
                       >
-                        <RefreshCw className="w-5 h-5" />
+                        <RefreshCw className="w-4 h-4" />
                       </motion.div>
                     ) : (
-                      <>Send Enquiry <ArrowRight className="w-4 h-4" /></>
+                      <>Transmit Docket <ChevronRight className="w-4 h-4" /></>
                     )}
                   </button>
                 )}
               </div>
             </form>
           </motion.div>
+
         </div>
       </div>
     </section>
   );
 };
 
+// ----------------------------------------------------------------------
+// CORPORATE FOOTER
+// ----------------------------------------------------------------------
 const Footer = () => {
   return (
-    <footer className="bg-white/90 backdrop-blur-3xl pt-16 pb-8 border-t border-zinc-200 text-zinc-900 relative overflow-hidden z-10">
+    <footer className="bg-zinc-50 border-t border-zinc-200 pt-16 pb-8 text-zinc-650 relative overflow-hidden z-10">
+      
+      {/* Mega Engraved watermark */}
       <div className="absolute inset-0 flex items-center justify-center pointer-events-none select-none overflow-hidden z-0">
-        <span className="text-[25vw] font-display font-black text-zinc-900/[0.03] whitespace-nowrap">BHARAT</span>
+        <span className="text-[25vw] font-black text-zinc-200/[0.2] whitespace-nowrap tracking-wider font-sans">BHARAT</span>
       </div>
+
       <div className="max-w-7xl mx-auto px-6 relative z-10">
         <motion.div 
           initial="hidden"
@@ -1490,74 +2468,74 @@ const Footer = () => {
           viewport={{ once: true }}
           variants={{
             hidden: { opacity: 0 },
-            visible: { opacity: 1, transition: { staggerChildren: 0.1 } }
+            visible: { opacity: 1, transition: { staggerChildren: 0.08 } }
           }}
           className="grid md:grid-cols-2 lg:grid-cols-5 gap-12 mb-12"
         >
-          <motion.div variants={{ hidden: { opacity: 0, y: 20 }, visible: { opacity: 1, y: 0 } }} className="lg:col-span-2">
-            <Link to="/" className="inline-flex items-center gap-3 group mb-6">
-              <div className="relative flex items-center justify-center w-12 h-12 rounded-xl bg-gradient-to-br from-orange-500 to-red-600 shadow-lg shadow-orange-500/30 overflow-hidden">
-                <div className="absolute inset-0 bg-[url('https://www.transparenttextures.com/patterns/stardust.png')] opacity-10 mix-blend-multiply"></div>
+          <motion.div variants={{ hidden: { opacity: 0, y: 15 }, visible: { opacity: 1, y: 0 } }} className="lg:col-span-2">
+            <Link to="/" className="inline-flex items-center gap-3 group mb-5">
+              <div className="relative flex items-center justify-center w-11 h-11 rounded-xl bg-gradient-to-br from-orange-500 to-red-650 shadow-md shadow-orange-500/10 overflow-hidden">
                 <div className="absolute inset-0 bg-gradient-to-t from-black/10 to-transparent"></div>
-                <Flame className="text-white w-7 h-7 relative z-10 group-hover:scale-110 group-hover:rotate-12 transition-transform duration-500 ease-out" />
+                <Flame className="text-white w-6 h-6 relative z-10 group-hover:scale-110 group-hover:rotate-12 transition-transform duration-500 ease-out" />
               </div>
-              <div className="flex flex-col justify-center">
-                <span className="font-semibold text-xl leading-none tracking-wide text-zinc-900">
+              <div className="flex flex-col justify-center text-left">
+                <span className="font-bold text-lg leading-none tracking-wide text-zinc-900 group-hover:text-orange-600 transition-colors">
                   BHARAT
                 </span>
-                <span className="text-[11px] leading-none tracking-widest text-orange-600 uppercase mt-1 font-medium">
-                  Industrial Solutions
+                <span className="text-[9px] leading-none tracking-widest text-zinc-500 uppercase mt-1 font-semibold font-mono">
+                  TRADING CORPORATION
                 </span>
               </div>
             </Link>
-            <p className="text-zinc-600 text-sm leading-relaxed max-w-sm">
-              Precision engineered heating solutions for plastics, pharma, food processing, and textile industries across PAN India.
+            
+            <p className="text-zinc-500 text-xs leading-relaxed max-w-sm font-mono">
+              Precision custom-engineered industrial heating elements manufactured with dense MgO insulation and premium corrosion-resistant alloys. Pan India delivery.
             </p>
           </motion.div>
 
-          <motion.div variants={{ hidden: { opacity: 0, y: 20 }, visible: { opacity: 1, y: 0 } }}>
-            <h4 className="text-xs tracking-wider text-orange-600 uppercase mb-6 font-semibold">Products</h4>
-            <ul className="flex flex-col gap-3">
-              <li><a href="#products" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Tubular Heaters</a></li>
-              <li><a href="#products" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Band Heaters</a></li>
-              <li><a href="#products" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Cartridge Heaters</a></li>
-              <li><a href="#products" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Coil / Wire Elements</a></li>
+          <motion.div variants={{ hidden: { opacity: 0, y: 15 }, visible: { opacity: 1, y: 0 } }}>
+            <h4 className="text-[10px] tracking-widest text-orange-655 uppercase mb-5 font-bold font-mono">Categories</h4>
+            <ul className="flex flex-col gap-2.5 text-xs font-mono font-semibold">
+              <li><a href="#products" className="text-zinc-550 hover:text-black transition-colors">Tubular Heaters</a></li>
+              <li><a href="#products" className="text-zinc-550 hover:text-black transition-colors">Band Heaters</a></li>
+              <li><a href="#products" className="text-zinc-550 hover:text-black transition-colors">Cartridge Heaters</a></li>
+              <li><a href="#products" className="text-zinc-550 hover:text-black transition-colors">Immersion Rods</a></li>
             </ul>
           </motion.div>
 
-          <motion.div variants={{ hidden: { opacity: 0, y: 20 }, visible: { opacity: 1, y: 0 } }}>
-            <h4 className="text-xs tracking-wider text-orange-600 uppercase mb-6 font-semibold">Industries</h4>
-            <ul className="flex flex-col gap-3">
-              <li><a href="#industries" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Plastics & Rubber</a></li>
-              <li><a href="#industries" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Food Processing</a></li>
-              <li><a href="#industries" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Pharmaceutical</a></li>
-              <li><a href="#industries" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Textile & Garments</a></li>
+          <motion.div variants={{ hidden: { opacity: 0, y: 15 }, visible: { opacity: 1, y: 0 } }}>
+            <h4 className="text-[10px] tracking-widest text-orange-655 uppercase mb-5 font-bold font-mono">Key Sectors</h4>
+            <ul className="flex flex-col gap-2.5 text-xs font-mono font-semibold">
+              <li><a href="#industries" className="text-zinc-550 hover:text-black transition-colors">Plastics & Rubber</a></li>
+              <li><a href="#industries" className="text-zinc-550 hover:text-black transition-colors">Food Processing</a></li>
+              <li><a href="#industries" className="text-zinc-550 hover:text-black transition-colors">Pharmaceutical</a></li>
+              <li><a href="#industries" className="text-zinc-550 hover:text-black transition-colors">Textile & Garment</a></li>
             </ul>
           </motion.div>
 
-          <motion.div variants={{ hidden: { opacity: 0, y: 20 }, visible: { opacity: 1, y: 0 } }}>
-            <h4 className="text-xs tracking-wider text-orange-600 uppercase mb-6 font-semibold">Company</h4>
-            <ul className="flex flex-col gap-3">
-              <li><a href="#why-us" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Why Choose Us</a></li>
-              <li><a href="#process" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Our Process</a></li>
-              <li><a href="#contact" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Get a Quote</a></li>
-              <li><a href="#contact" className="text-sm text-zinc-600 hover:text-orange-600 transition-colors">Contact Us</a></li>
+          <motion.div variants={{ hidden: { opacity: 0, y: 15 }, visible: { opacity: 1, y: 0 } }}>
+            <h4 className="text-[10px] tracking-widest text-orange-655 uppercase mb-5 font-bold font-mono">Accreditation</h4>
+            <ul className="flex flex-col gap-2.5 text-xs text-zinc-500 font-mono">
+              <li>MSME Registration</li>
+              <li>Make in India Support</li>
+              <li>HV Dielectric Tested</li>
+              <li>Estd 1995</li>
             </ul>
           </motion.div>
         </motion.div>
 
         <div className="flex flex-col md:flex-row justify-between items-center pt-8 border-t border-zinc-200 gap-4">
-          <div className="text-xs text-zinc-500">
-            © {new Date().getFullYear()} <span className="text-orange-600">{COMPANY_DETAILS.name}</span>. {COMPANY_DETAILS.address}. All rights reserved.
+          <div className="text-[10px] text-zinc-500 font-mono">
+            © {new Date().getFullYear()} <span className="text-orange-600 font-bold">{COMPANY_DETAILS.name}</span>. ALL RIGHTS RESERVED.
           </div>
-          <div className="flex items-center gap-4 text-xs text-zinc-500">
-            <span>Mon – Sat: 9:00 AM – 6:00 PM</span>
+          
+          <div className="flex flex-wrap items-center gap-4 text-[10px] text-zinc-500 font-mono">
+            <span>MON – SAT: 9:00 AM – 6:00 PM</span>
             <span>·</span>
-            <span>MSME Registered</span>
+            <span>Accredited MSME</span>
             <span>·</span>
-            <div className="flex items-center gap-2">
-              <img src="/make-in-india.png" alt="Make in India" className="h-6 object-contain opacity-80 hover:opacity-100 transition-opacity" />
-              <span className="font-semibold text-zinc-900">Make in India</span>
+            <div className="flex items-center gap-1.5">
+              <span>MAKE IN INDIA</span>
             </div>
           </div>
         </div>
@@ -1566,46 +2544,45 @@ const Footer = () => {
   );
 };
 
-
-
+// ----------------------------------------------------------------------
+// FLOATING HOTLINKS (WHATSAPP, MAIL)
+// ----------------------------------------------------------------------
 const FloatingContact = () => {
   return (
-    <div className="fixed bottom-8 right-8 z-[90] flex flex-col gap-4">
-      {/* WhatsApp Floating Button */}
+    <div className="fixed bottom-8 right-8 z-[90] flex flex-col gap-3">
+      {/* WhatsApp Hotkey */}
       <motion.a
         href={`https://wa.me/${COMPANY_DETAILS.phone.replace(/[\s-]/g, '')}`}
         target="_blank"
         rel="noopener noreferrer"
         initial={{ opacity: 0, scale: 0.5, x: 20 }}
         animate={{ opacity: 1, scale: 1, x: 0 }}
-        whileHover={{ scale: 1.1 }}
-        whileTap={{ scale: 0.9 }}
-        className="bg-[#25D366] text-white p-4 rounded-full shadow-2xl flex items-center justify-center group relative"
+        whileHover={{ scale: 1.08 }}
+        className="bg-[#25D366] text-white p-3.5 rounded-xl shadow-2xl flex items-center justify-center group relative border border-[#20bd5a] cursor-pointer"
       >
         <svg 
           viewBox="0 0 24 24" 
-          className="w-6 h-6 fill-current"
+          className="w-5.5 h-5.5 fill-current"
           xmlns="http://www.w3.org/2000/svg"
         >
           <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z"/>
         </svg>
-        <span className="absolute right-full mr-4 bg-zinc-900 text-white text-xs font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none">
-          WhatsApp Us
+        <span className="absolute right-full mr-4 bg-zinc-900 border border-zinc-800 text-white text-[10px] font-bold px-3 py-1.5 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none font-mono tracking-widest uppercase">
+          WhatsApp
         </span>
       </motion.a>
 
-      {/* Email Floating Button */}
+      {/* Email Hotkey */}
       <motion.a
         href={`mailto:${COMPANY_DETAILS.email}`}
         initial={{ opacity: 0, scale: 0.5, x: 20 }}
         animate={{ opacity: 1, scale: 1, x: 0 }}
-        transition={{ delay: 0.1 }}
-        whileHover={{ scale: 1.1 }}
-        whileTap={{ scale: 0.9 }}
-        className="bg-orange-600 text-white p-4 rounded-full shadow-2xl flex items-center justify-center group relative"
+        transition={{ delay: 0.08 }}
+        whileHover={{ scale: 1.08 }}
+        className="bg-orange-600 hover:bg-orange-500 text-white p-3.5 rounded-xl shadow-2xl flex items-center justify-center group relative border border-orange-500 cursor-pointer"
       >
-        <Mail className="w-6 h-6" />
-        <span className="absolute right-full mr-4 bg-zinc-900 text-white text-xs font-bold px-2 py-1 rounded opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none">
+        <Mail className="w-5.5 h-5.5" />
+        <span className="absolute right-full mr-4 bg-zinc-900 border border-zinc-800 text-white text-[10px] font-bold px-3 py-1.5 rounded-lg opacity-0 group-hover:opacity-100 transition-opacity whitespace-nowrap pointer-events-none font-mono tracking-widest uppercase">
           Email Us
         </span>
       </motion.a>
@@ -1613,67 +2590,22 @@ const FloatingContact = () => {
   );
 };
 
-const ProductMarquee = () => {
-  return (
-    <section className="py-24 bg-white border-t border-zinc-200 overflow-hidden relative">
-      <div className="max-w-7xl mx-auto px-6 mb-16 text-center">
-        <h2 className="text-orange-600 font-semibold text-xs uppercase tracking-wider mb-3">Our Complete Range</h2>
-        <h3 className="text-3xl md:text-4xl font-bold text-zinc-900">Featured Manufacturing Range</h3>
-      </div>
-      
-      <div className="relative flex overflow-x-hidden">
-        {/* Gradient fades for smooth edges */}
-        <div className="absolute top-0 left-0 w-16 md:w-48 h-full bg-gradient-to-r from-white to-transparent z-10 pointer-events-none"></div>
-        <div className="absolute top-0 right-0 w-16 md:w-48 h-full bg-gradient-to-l from-white to-transparent z-10 pointer-events-none"></div>
-        
-        <motion.div 
-          className="flex gap-8 whitespace-nowrap px-4"
-          animate={{ x: ["0%", "-50%"] }}
-          transition={{ ease: "linear", duration: 40, repeat: Infinity }}
-        >
-          {/* Double the array for seamless infinite scroll effect */}
-          {[...PRODUCTS, ...PRODUCTS].map((product, idx) => (
-            <Link 
-              to={`/product/${product.id}`} 
-              key={`${product.id}-${idx}`}
-              className="group flex flex-col w-64 md:w-80 shrink-0"
-            >
-              <div className="w-full h-48 md:h-56 rounded-2xl overflow-hidden mb-5 border border-zinc-200 shadow-sm relative">
-                <img 
-                  src={product.image} 
-                  alt={product.name} 
-                  className="w-full h-full object-cover group-hover:scale-110 transition-transform duration-700 ease-[0.22,1,0.36,1]" 
-                  referrerPolicy="no-referrer"
-                />
-                <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors duration-300"></div>
-              </div>
-              <h3 className="text-lg font-bold text-zinc-900 text-center truncate group-hover:text-orange-600 transition-colors px-2">
-                {product.name}
-              </h3>
-            </Link>
-          ))}
-        </motion.div>
-      </div>
-    </section>
-  );
-};
-
+// ----------------------------------------------------------------------
+// PAGE ASSEMBLIES
+// ----------------------------------------------------------------------
 const Home = () => {
-  const lenis = useLenis();
-
   useEffect(() => {
-    document.title = `${COMPANY_DETAILS.name} | Industrial Heating Elements`;
+    document.title = `${COMPANY_DETAILS.name} | Heavy-Duty Heating Elements`;
     
-    // Handle hash scrolling on load if there's a hash in the URL
-    if (window.location.hash && lenis) {
+    if (window.location.hash) {
       const element = document.querySelector(window.location.hash);
       if (element) {
         setTimeout(() => {
-          lenis.scrollTo(element as HTMLElement, { offset: -80 });
+          element.scrollIntoView({ behavior: 'auto' });
         }, 100);
       }
     }
-  }, [lenis]);
+  }, []);
 
   return (
     <>
@@ -1693,65 +2625,31 @@ const Home = () => {
 
 export default function App() {
   const location = useLocation();
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'auto' });
+  }, [location.pathname]);
+
   return (
-    <ReactLenis root options={{ lerp: 0.1, duration: 1.5, smoothWheel: true }}>
-      <ScrollHandler />
-      <div className="min-h-screen bg-white font-sans selection:bg-orange-500/30 selection:text-zinc-900 flex flex-col relative text-zinc-900">
-
-
-        <Navbar />
-        
-        <main className="flex-grow relative z-10">
-          <AnimatePresence mode="wait">
-            <Routes location={location}>
-              <Route path="/" element={<><PageTransition /><Home /></>} />
-              <Route path="/product/:id" element={<><PageTransition /><ProductDetails /></>} />
-            </Routes>
-          </AnimatePresence>
-        </main>
-
-        <Footer />
-        <FloatingContact />
-        <BackToTop />
-      </div>
-    </ReactLenis>
-  );
-}
-
-function ScrollHandler() {
-  const lenis = useLenis();
-  const location = useLocation();
-
-  // Scroll to top on route change
-  useEffect(() => {
-    if (lenis && !window.location.hash) {
-      lenis.scrollTo(0, { immediate: true });
-    }
-  }, [location.pathname, lenis]);
-
-  // Handle anchor links smoothly
-  useEffect(() => {
-    const handleClick = (e: MouseEvent) => {
-      const target = e.target as HTMLElement;
-      const anchor = target.closest('a');
+    <div className="min-h-screen bg-white font-sans selection:bg-orange-500/20 selection:text-black flex flex-col relative overflow-hidden">
       
-      if (anchor && anchor.href.includes('#')) {
-        const url = new URL(anchor.href);
-        if (url.pathname === window.location.pathname && url.hash) {
-          e.preventDefault();
-          const el = document.querySelector(url.hash);
-          if (el && lenis) {
-            lenis.scrollTo(el as HTMLElement, { offset: -80 });
-            // Update URL without jumping
-            window.history.pushState(null, '', url.hash);
-          }
-        }
-      }
-    };
+      {/* Global rises particle embers backdrop */}
+      <HeatShaderBackground />
+      
+      <Navbar />
+      
+      <main className="flex-grow relative z-10">
+        <AnimatePresence mode="wait">
+          <Routes location={location} key={location.pathname}>
+            <Route path="/" element={<Home />} />
+            <Route path="/product/:id" element={<ProductDetails />} />
+          </Routes>
+        </AnimatePresence>
+      </main>
 
-    document.addEventListener('click', handleClick);
-    return () => document.removeEventListener('click', handleClick);
-  }, [lenis]);
-
-  return null;
+      <Footer />
+      <FloatingContact />
+      <BackToTop />
+    </div>
+  );
 }
